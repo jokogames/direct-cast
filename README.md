@@ -4,10 +4,13 @@ Logiciel de streaming pour Windows, en Rust (egui) : compose une scène et la di
 
 ## État
 
-Première itération :
+Version 0.2 :
 - connexion au compte Twitch ;
-- une scène « Test » avec une source texte modifiable, et son aperçu ;
-- diffusion en 1280×720 à 30 i/s (NVENC ou x264).
+- plusieurs scènes (ajouter, dupliquer, renommer, supprimer), gardées d'une session à l'autre ;
+- sources : texte, image, capture d'écran (entier ou une zone), capture de fenêtre, webcam,
+  mire de test, et entrées audio mixées dans le stream ;
+- aperçu où l'on clique une source pour la choisir et la fait glisser pour la déplacer ;
+- diffusion de 854×480 à 1920×1080, à 30 ou 60 i/s, de 1000 à 8000 kb/s (NVENC ou x264).
 
 ## Lancer
 

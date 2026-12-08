@@ -1,14 +1,18 @@
 //! Main window.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{Config, Encoder};
-use crate::scene::{HEIGHT, Renderer, SceneCollection, SourceKind, WIDTH};
+use crate::config::{self, Config, Encoder, FPS_CHOICES};
+use crate::media::{self, Devices, Media};
+use crate::scene::{
+    Canvas, CaptureDevice, Renderer, Scene, SceneCollection, Source, SourceKind, fit_in_box,
+};
 use crate::stream::{self, Stream, StreamSettings};
 use crate::sync::{lock, read, write};
 use crate::twitch::{self, Account, DeviceCode, Tokens};
@@ -25,6 +29,7 @@ enum Msg {
     LoginFailed(u64, String),
     StreamReady { tokens: Tokens, url: String },
     StreamFailed(String),
+    Devices(Devices),
 }
 
 enum Auth {
@@ -41,9 +46,18 @@ pub struct DirectCastApp {
     auth_error: Option<String>,
     login_attempt: u64,
     scenes: Arc<RwLock<SceneCollection>>,
+    media: Arc<Media>,
+    ffmpeg: Option<PathBuf>,
+    devices: Devices,
+    /// Revision last written to disk, and when the scenes last changed.
+    saved_rev: u64,
+    seen_rev: u64,
+    changed_at: Instant,
     renderer: Option<Renderer>,
     preview_buf: Vec<u8>,
     preview_rev: u64,
+    preview_frame: u64,
+    preview_at: Instant,
     preview_tex: Option<egui::TextureHandle>,
     selected_source: usize,
     stream: Option<Stream>,
@@ -61,9 +75,82 @@ fn needs_client_id(known: &str) -> bool {
     known.trim().is_empty()
 }
 
-/// Largest 16:9 size fitting in `avail`.
-fn fit_canvas(avail: egui::Vec2) -> egui::Vec2 {
-    let ratio = WIDTH as f32 / HEIGHT as f32;
+/// The preview is redrawn at most this often while captures run.
+const PREVIEW_PERIOD: Duration = Duration::from_millis(33);
+
+fn kind_label(kind: &SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Text { .. } => "texte",
+        SourceKind::Image { .. } => "image",
+        SourceKind::Capture { device } => match device {
+            CaptureDevice::Screen { .. } => "écran",
+            CaptureDevice::Window { .. } => "fenêtre",
+            CaptureDevice::Webcam { .. } => "webcam",
+            CaptureDevice::TestPattern => "mire",
+        },
+        SourceKind::Audio { .. } => "audio",
+    }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn pick_image() -> Option<String> {
+    rfd::FileDialog::new()
+        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+        .pick_file()
+        .map(|p| p.display().to_string())
+}
+
+/// A choice among `options`, keeping a current value that is not (or no longer) listed.
+fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[String]) -> bool {
+    let mut changed = false;
+    let shown = if value.is_empty() {
+        "(aucun)".to_owned()
+    } else {
+        value.clone()
+    };
+    egui::ComboBox::from_label(label)
+        .selected_text(shown)
+        .width(200.0)
+        .show_ui(ui, |ui| {
+            for o in options {
+                changed |= ui.selectable_value(value, o.clone(), o).changed();
+            }
+            if options.is_empty() {
+                ui.weak("Aucun périphérique trouvé");
+            }
+        });
+    changed
+}
+
+/// The rectangle a source covers on the canvas, for picking and outlining it in the preview.
+fn source_bounds(src: &Source, frame_size: Option<(u32, u32)>) -> Option<[f32; 4]> {
+    match &src.kind {
+        SourceKind::Audio { .. } => None,
+        SourceKind::Text { text, size, .. } => {
+            let w = (text.chars().count().max(1) as f32) * size * 0.55;
+            Some([src.x - w / 2.0, src.y - size / 2.0, w, *size])
+        }
+        _ => Some(match frame_size {
+            Some((fw, fh)) => fit_in_box(fw, fh, src.x, src.y, src.width, src.height),
+            None => [
+                src.x - src.width / 2.0,
+                src.y - src.height / 2.0,
+                src.width,
+                src.height,
+            ],
+        }),
+    }
+}
+
+/// Largest size of the canvas's proportions fitting in `avail`.
+fn fit_canvas(avail: egui::Vec2, canvas: Canvas) -> egui::Vec2 {
+    let ratio = canvas.width as f32 / canvas.height as f32;
     if avail.y <= 0.0 || avail.x <= 0.0 {
         egui::Vec2::ZERO
     } else if avail.x / avail.y > ratio {
@@ -84,9 +171,17 @@ impl DirectCastApp {
             auth: Auth::Checking,
             auth_error: None,
             login_attempt: 0,
-            scenes: Arc::new(RwLock::new(SceneCollection::with_test_scene())),
+            scenes: Arc::new(RwLock::new(config::load_scenes())),
+            media: Arc::default(),
+            ffmpeg: None,
+            devices: Devices::default(),
+            saved_rev: 1,
+            seen_rev: 1,
+            changed_at: Instant::now(),
             preview_buf: Vec::new(),
             preview_rev: 0,
+            preview_frame: 0,
+            preview_at: Instant::now(),
             preview_tex: None,
             selected_source: 0,
             stream: None,
@@ -99,8 +194,36 @@ impl DirectCastApp {
             rx,
             ctx: cc.egui_ctx.clone(),
         };
+        app.ffmpeg = stream::find_ffmpeg(&app.config.ffmpeg_path);
+        app.refresh_devices();
         app.restore_session();
         app
+    }
+
+    fn refresh_devices(&mut self) {
+        if let Some(ffmpeg) = self.ffmpeg.clone() {
+            self.spawn(move || Msg::Devices(media::list_devices(&ffmpeg)));
+        }
+    }
+
+    /// Writes the scenes a second after the last change, not at every keystroke.
+    fn save_scenes_when_idle(&mut self, force: bool) {
+        let sc = read(&self.scenes);
+        if sc.revision == self.saved_rev {
+            return;
+        }
+        if self.seen_rev != sc.revision {
+            self.seen_rev = sc.revision;
+            self.changed_at = Instant::now();
+        }
+        if force || self.changed_at.elapsed() > Duration::from_secs(1) {
+            let res = config::save_scenes(&sc);
+            self.saved_rev = sc.revision;
+            drop(sc);
+            if let Err(e) = res {
+                self.stream_error = Some(format!("{e:#}"));
+            }
+        }
     }
 
     fn sender(&self) -> impl Fn(Msg) + Send + 'static {
@@ -200,7 +323,11 @@ impl DirectCastApp {
 
     fn launch_pipeline(&mut self, url: String) {
         self.stream_starting = false;
-        let Some(ffmpeg) = stream::find_ffmpeg(&self.config.ffmpeg_path) else {
+        if self.ffmpeg.is_none() {
+            self.ffmpeg = stream::find_ffmpeg(&self.config.ffmpeg_path);
+            self.refresh_devices();
+        }
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.stream_error = Some(
                 "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg) puis relance Direct Cast."
                     .into(),
@@ -213,13 +340,20 @@ impl DirectCastApp {
             "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264."
                 .into()
         });
+        let (canvas, audio) = {
+            let sc = read(&self.scenes);
+            (sc.canvas, sc.active_scene().audio_inputs())
+        };
         let settings = StreamSettings {
             ffmpeg,
             encoder,
             bitrate_kbps: self.config.video_bitrate_kbps,
+            canvas,
+            fps: self.config.fps,
+            audio,
             url,
         };
-        match Stream::start(settings, self.scenes.clone()) {
+        match Stream::start(settings, self.scenes.clone(), self.media.clone()) {
             Ok(s) => self.stream = Some(s),
             Err(e) => self.stream_error = Some(format!("{e:#}")),
         }
@@ -269,6 +403,7 @@ impl DirectCastApp {
                     self.stream_starting = false;
                     self.stream_error = Some(e);
                 }
+                Msg::Devices(d) => self.devices = d,
             }
         }
         let ended = self
@@ -287,22 +422,121 @@ impl DirectCastApp {
         let Some(renderer) = &self.renderer else {
             return;
         };
-        let sc = read(&self.scenes);
-        if sc.revision == self.preview_rev && self.preview_tex.is_some() {
-            return;
-        }
-        renderer.render(sc.active_scene(), &mut self.preview_buf);
-        self.preview_rev = sc.revision;
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [WIDTH as usize, HEIGHT as usize],
-            &self.preview_buf,
-        );
+        let (canvas, rev, live) = {
+            let sc = read(&self.scenes);
+            (sc.canvas, sc.revision, sc.active_scene().is_live())
+        };
+        let size = [canvas.width as usize, canvas.height as usize];
+        // While streaming, show what is sent rather than composing it a second time.
+        let sent = self
+            .stream
+            .as_ref()
+            .and_then(|s| lock(&s.stats.last_frame).clone())
+            .filter(|(_, f)| f.len() == canvas.bytes());
+        let img = if let Some((n, frame)) = sent {
+            if n == self.preview_frame && self.preview_tex.is_some() {
+                return;
+            }
+            self.preview_frame = n;
+            egui::ColorImage::from_rgba_unmultiplied(size, &frame)
+        } else {
+            let stale = rev != self.preview_rev || self.preview_tex.is_none();
+            if !stale && !(live && self.preview_at.elapsed() >= PREVIEW_PERIOD) {
+                return;
+            }
+            let sc = read(&self.scenes);
+            renderer.render(
+                sc.active_scene(),
+                canvas,
+                self.media.as_ref(),
+                &mut self.preview_buf,
+            );
+            egui::ColorImage::from_rgba_unmultiplied(size, &self.preview_buf)
+        };
+        self.preview_rev = rev;
+        self.preview_at = Instant::now();
         match &mut self.preview_tex {
             Some(t) => t.set(img, egui::TextureOptions::LINEAR),
             None => {
                 self.preview_tex =
                     Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR))
             }
+        }
+    }
+
+    /// The preview, where a click picks a source and a drag moves it.
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let Some(tex) = &self.preview_tex else {
+            return;
+        };
+        let mut sc = write(&self.scenes);
+        let canvas = sc.canvas;
+        let size = fit_canvas(ui.available_size(), canvas);
+        let rect = egui::Rect::from_center_size(ui.available_rect_before_wrap().center(), size);
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let scale = rect.width() / canvas.width as f32;
+        let to_canvas = |p: egui::Pos2| ((p - rect.min) / scale).to_pos2();
+        let media = self.media.clone();
+        let frame_size = |src: &Source| match &src.kind {
+            SourceKind::Image { path } => media.image_error(path).is_none().then(|| {
+                crate::scene::FrameSource::image(media.as_ref(), path).map(|f| (f.width, f.height))
+            })?,
+            SourceKind::Capture { .. } => Some((canvas.width, canvas.height)),
+            _ => None,
+        };
+
+        if (response.clicked() || response.drag_started())
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let p = to_canvas(p);
+            let hit = sc
+                .active_scene()
+                .sources
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, s)| s.visible)
+                .find(|(_, s)| {
+                    source_bounds(s, frame_size(s)).is_some_and(|[x, y, w, h]| {
+                        p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h
+                    })
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = hit {
+                self.selected_source = i;
+            }
+        }
+        let selected = self.selected_source;
+        if response.dragged() {
+            let d = response.drag_delta() / scale;
+            if let Some(src) = sc.active_scene_mut().sources.get_mut(selected)
+                && !matches!(src.kind, SourceKind::Audio { .. })
+                && d != egui::Vec2::ZERO
+            {
+                src.x = (src.x + d.x).clamp(0.0, canvas.width as f32);
+                src.y = (src.y + d.y).clamp(0.0, canvas.height as f32);
+                sc.revision += 1;
+            }
+        }
+        if let Some(src) = sc.active_scene().sources.get(selected)
+            && let Some([x, y, w, h]) = source_bounds(src, frame_size(src))
+        {
+            let r = egui::Rect::from_min_size(
+                rect.min + egui::vec2(x, y) * scale,
+                egui::vec2(w, h) * scale,
+            );
+            ui.painter().rect_stroke(
+                r.intersect(rect),
+                0.0,
+                egui::Stroke::new(1.5, LIVE),
+                egui::StrokeKind::Outside,
+            );
         }
     }
 
@@ -332,62 +566,308 @@ impl DirectCastApp {
     }
 
     fn scenes_panel(&mut self, ui: &mut egui::Ui) {
-        let mut sc = write(&self.scenes);
+        let scenes = self.scenes.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut sc = write(&scenes);
+            let mut changed = false;
+            ui.heading("Scènes");
+            let active = sc.active;
+            for i in 0..sc.scenes.len() {
+                if ui
+                    .selectable_label(i == active, &sc.scenes[i].name)
+                    .clicked()
+                    && i != active
+                {
+                    sc.active = i;
+                    self.selected_source = 0;
+                    changed = true;
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("＋").on_hover_text("Nouvelle scène").clicked() {
+                    let name = sc.fresh_name("Scène");
+                    sc.scenes.push(Scene::empty(name));
+                    sc.active = sc.scenes.len() - 1;
+                    self.selected_source = 0;
+                    changed = true;
+                }
+                if ui.button("Dupliquer").clicked() {
+                    let mut copy = sc.active_scene().clone();
+                    copy.name = sc.fresh_name(&format!("{} copie", copy.name));
+                    let at = sc.active + 1;
+                    sc.scenes.insert(at, copy);
+                    sc.active = at;
+                    changed = true;
+                }
+                let can_delete = sc.scenes.len() > 1;
+                if ui
+                    .add_enabled(can_delete, egui::Button::new("Supprimer"))
+                    .clicked()
+                {
+                    let at = sc.active;
+                    sc.scenes.remove(at);
+                    sc.active = at.min(sc.scenes.len() - 1);
+                    self.selected_source = 0;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Nom");
+                changed |= ui
+                    .text_edit_singleline(&mut sc.active_scene_mut().name)
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Fond");
+                changed |= ui
+                    .color_edit_button_srgba_unmultiplied(&mut sc.active_scene_mut().background)
+                    .changed();
+            });
+
+            ui.separator();
+            ui.heading("Sources");
+            ui.small("Dessinées de haut en bas : la dernière passe devant.");
+            let canvas = sc.canvas;
+            let scene = sc.active_scene_mut();
+            for (i, src) in scene.sources.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut src.visible, "").changed();
+                    let label = format!("{} · {}", src.name, kind_label(&src.kind));
+                    if ui
+                        .selectable_label(i == self.selected_source, label)
+                        .clicked()
+                    {
+                        self.selected_source = i;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.menu_button("＋ Ajouter", |ui| {
+                    let mut add = |src: Source| {
+                        scene.sources.push(src);
+                        self.selected_source = scene.sources.len() - 1;
+                        changed = true;
+                    };
+                    if ui.button("Texte").clicked() {
+                        add(Source::text("Texte", canvas));
+                    }
+                    if ui.button("Image…").clicked() {
+                        let path = pick_image().unwrap_or_default();
+                        add(Source::new("Image", SourceKind::Image { path }, canvas));
+                    }
+                    let captures = [
+                        CaptureDevice::Screen { region: None },
+                        CaptureDevice::Window {
+                            title: String::new(),
+                        },
+                        CaptureDevice::Webcam {
+                            name: self.devices.video.first().cloned().unwrap_or_default(),
+                        },
+                        CaptureDevice::TestPattern,
+                    ];
+                    for device in captures {
+                        if ui.button(device.label()).clicked() {
+                            let name = device.label();
+                            add(Source::new(name, SourceKind::Capture { device }, canvas));
+                        }
+                    }
+                    if ui.button("Audio").clicked() {
+                        let device = self.devices.audio.first().cloned().unwrap_or_default();
+                        add(Source::new(
+                            "Audio",
+                            SourceKind::Audio {
+                                device,
+                                volume: 1.0,
+                            },
+                            canvas,
+                        ));
+                    }
+                });
+                let n = scene.sources.len();
+                let i = self.selected_source;
+                if ui
+                    .add_enabled(i > 0 && i < n, egui::Button::new("⏶"))
+                    .on_hover_text("Vers l'arrière")
+                    .clicked()
+                {
+                    scene.sources.swap(i, i - 1);
+                    self.selected_source -= 1;
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new("⏷"))
+                    .on_hover_text("Vers l'avant")
+                    .clicked()
+                {
+                    scene.sources.swap(i, i + 1);
+                    self.selected_source += 1;
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(i < n, egui::Button::new("Supprimer"))
+                    .clicked()
+                {
+                    scene.sources.remove(i);
+                    self.selected_source = i.saturating_sub(1);
+                    changed = true;
+                }
+            });
+            if let Some(src) = scene.sources.get_mut(self.selected_source) {
+                ui.separator();
+                changed |= self.source_properties(ui, src, canvas);
+            }
+            if changed {
+                sc.revision += 1;
+            }
+        });
+    }
+
+    /// The selected source's settings; true when something changed.
+    fn source_properties(&mut self, ui: &mut egui::Ui, src: &mut Source, canvas: Canvas) -> bool {
         let mut changed = false;
-        ui.heading("Scènes");
-        let active = sc.active;
-        for i in 0..sc.scenes.len() {
-            if ui
-                .selectable_label(i == active, &sc.scenes[i].name)
-                .clicked()
-                && i != active
-            {
-                sc.active = i;
-                self.selected_source = 0;
+        ui.label(egui::RichText::new("Propriétés").strong());
+        ui.horizontal(|ui| {
+            ui.label("Nom");
+            changed |= ui.text_edit_singleline(&mut src.name).changed();
+        });
+        match &mut src.kind {
+            SourceKind::Text { text, size, color } => {
+                ui.label("Texte");
+                changed |= ui.text_edit_singleline(text).changed();
+                changed |= ui
+                    .add(egui::Slider::new(size, 12.0..=canvas.height as f32 * 0.6).text("Taille"))
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Couleur");
+                    changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
+                });
+            }
+            SourceKind::Image { path } => {
+                ui.label(if path.is_empty() {
+                    "Aucun fichier".to_owned()
+                } else {
+                    file_name(path)
+                })
+                .on_hover_text(path.as_str());
+                ui.horizontal(|ui| {
+                    if ui.button("Choisir…").clicked()
+                        && let Some(p) = pick_image()
+                    {
+                        *path = p;
+                        changed = true;
+                    }
+                    if ui.button("Recharger").clicked() {
+                        self.media.reload_image(path);
+                        changed = true;
+                    }
+                });
+                if let Some(e) = self.media.image_error(path) {
+                    ui.colored_label(WARN, e);
+                }
+            }
+            SourceKind::Capture { device } => {
+                changed |= self.capture_properties(ui, device);
+                if let Some(e) = self.media.capture_error(device) {
+                    ui.colored_label(WARN, e);
+                    if ui.button("Relancer la capture").clicked() {
+                        self.media.restart_capture(device);
+                    }
+                }
+            }
+            SourceKind::Audio { device, volume } => {
+                changed |= device_combo(ui, "Entrée", device, &self.devices.audio);
+                changed |= ui
+                    .add(egui::Slider::new(volume, 0.0..=2.0).text("Volume"))
+                    .changed();
+                ui.small(
+                    "Mixée dans le stream à son démarrage, si elle est visible dans la scène active.",
+                );
+                if ui.small_button("Actualiser la liste").clicked() {
+                    self.refresh_devices();
+                }
+                return changed;
+            }
+        }
+        if src.kind.is_raster() {
+            let (w, h) = (canvas.width as f32, canvas.height as f32);
+            changed |= ui
+                .add(egui::Slider::new(&mut src.width, 16.0..=w * 2.0).text("Largeur"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut src.height, 16.0..=h * 2.0).text("Hauteur"))
+                .changed();
+            if ui.button("Plein cadre").clicked() {
+                (src.x, src.y, src.width, src.height) = (w / 2.0, h / 2.0, w, h);
                 changed = true;
             }
         }
-        ui.separator();
-        ui.heading("Sources");
-        let active = sc.active;
-        let scene = &mut sc.scenes[active];
-        for (i, src) in scene.sources.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut src.visible, "").changed();
-                if ui
-                    .selectable_label(i == self.selected_source, &src.name)
-                    .clicked()
-                {
-                    self.selected_source = i;
+        changed |= ui
+            .add(egui::Slider::new(&mut src.x, 0.0..=canvas.width as f32).text("X"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut src.y, 0.0..=canvas.height as f32).text("Y"))
+            .changed();
+        ui.small("Astuce : fais glisser la source dans l'aperçu.");
+        changed
+    }
+
+    fn capture_properties(&mut self, ui: &mut egui::Ui, device: &mut CaptureDevice) -> bool {
+        let mut changed = false;
+        match device {
+            CaptureDevice::Screen { region } => {
+                let mut zone = region.is_some();
+                if ui.checkbox(&mut zone, "Seulement une zone").changed() {
+                    *region = zone.then_some([0, 0, 1280, 720]);
+                    changed = true;
                 }
-            });
-        }
-        if let Some(src) = scene.sources.get_mut(self.selected_source) {
-            ui.separator();
-            ui.label(egui::RichText::new(format!("Propriétés : {}", src.name)).strong());
-            match &mut src.kind {
-                SourceKind::Text { text, size, color } => {
-                    ui.label("Texte");
-                    changed |= ui.text_edit_singleline(text).changed();
-                    changed |= ui
-                        .add(egui::Slider::new(size, 12.0..=400.0).text("Taille"))
-                        .changed();
+                if let Some(r) = region {
                     ui.horizontal(|ui| {
-                        ui.label("Couleur");
-                        changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
+                        for (label, v, min) in [("x", 0, i32::MIN), ("y", 1, i32::MIN)] {
+                            ui.label(label);
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut r[v]).range(min..=16384))
+                                .changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for (label, v) in [("l", 2), ("h", 3)] {
+                            ui.label(label);
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut r[v]).range(16..=16384))
+                                .changed();
+                        }
                     });
                 }
             }
-            changed |= ui
-                .add(egui::Slider::new(&mut src.x, 0.0..=WIDTH as f32).text("X"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut src.y, 0.0..=HEIGHT as f32).text("Y"))
-                .changed();
+            CaptureDevice::Window { title } => {
+                ui.label("Titre exact de la fenêtre");
+                // Applied when the field is left, so ffmpeg is not restarted at every key.
+                let id = ui.make_persistent_id("window-title");
+                let mut buf = ui
+                    .data_mut(|d| d.get_temp::<String>(id))
+                    .unwrap_or_else(|| title.clone());
+                let r = ui.text_edit_singleline(&mut buf);
+                if r.lost_focus() && buf != *title {
+                    *title = buf.clone();
+                    changed = true;
+                }
+                if r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(id, buf));
+                } else {
+                    ui.data_mut(|d| d.remove::<String>(id));
+                }
+            }
+            CaptureDevice::Webcam { name } => {
+                changed |= device_combo(ui, "Caméra", name, &self.devices.video);
+                if ui.small_button("Actualiser la liste").clicked() {
+                    self.refresh_devices();
+                }
+            }
+            CaptureDevice::TestPattern => {
+                ui.small("Une image animée produite par ffmpeg, pour essayer.");
+            }
         }
-        if changed {
-            sc.revision += 1;
-        }
+        changed
     }
 
     fn controls_panel(&mut self, ui: &mut egui::Ui) {
@@ -397,6 +877,27 @@ impl DirectCastApp {
         let mut save = false;
 
         ui.add_enabled_ui(!live && !self.stream_starting, |ui| {
+            let current = read(&self.scenes).canvas;
+            let mut canvas = current;
+            egui::ComboBox::from_label("Résolution")
+                .selected_text(canvas.label())
+                .show_ui(ui, |ui| {
+                    for c in Canvas::PRESETS {
+                        ui.selectable_value(&mut canvas, c, c.label());
+                    }
+                });
+            if canvas != current {
+                write(&self.scenes).set_canvas(canvas);
+            }
+            egui::ComboBox::from_label("Images par seconde")
+                .selected_text(self.config.fps.to_string())
+                .show_ui(ui, |ui| {
+                    for f in FPS_CHOICES {
+                        save |= ui
+                            .selectable_value(&mut self.config.fps, f, f.to_string())
+                            .changed();
+                    }
+                });
             egui::ComboBox::from_label("Encodeur")
                 .selected_text(self.config.encoder.label())
                 .show_ui(ui, |ui| {
@@ -408,7 +909,7 @@ impl DirectCastApp {
                 });
             save |= ui
                 .add(
-                    egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=6000)
+                    egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=8000)
                         .text("Débit vidéo (kb/s)"),
                 )
                 .drag_stopped();
@@ -452,6 +953,7 @@ impl DirectCastApp {
                 secs % 60
             ));
             ui.label(format!("Images envoyées : {frames}"));
+            ui.small("Changer de scène est immédiat ; l'audio reste celui du démarrage.");
         }
         if let Some(n) = &self.stream_notice {
             ui.small(n);
@@ -559,6 +1061,17 @@ impl eframe::App for DirectCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_messages();
+        let live = {
+            let sc = read(&self.scenes);
+            self.media.sync_captures(
+                self.ffmpeg.as_deref(),
+                sc.canvas,
+                self.config.fps,
+                &sc.wanted_captures(),
+            );
+            sc.active_scene().is_live()
+        };
+        self.save_scenes_when_idle(false);
         self.update_preview(&ctx);
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
@@ -574,19 +1087,14 @@ impl eframe::App for DirectCastApp {
                 .resizable(true)
                 .show(ui, |ui| self.log_panel(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(tex) = &self.preview_tex {
-                let size = fit_canvas(ui.available_size());
-                ui.centered_and_justified(|ui| {
-                    ui.add(egui::Image::new((tex.id(), size)).fit_to_exact_size(size));
-                });
-            }
-        });
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
 
         if !matches!(self.auth, Auth::LoggedIn { .. } | Auth::Checking) {
             self.login_window(&ctx);
         }
-        if self.stream.is_some() {
+        if live {
+            ctx.request_repaint_after(PREVIEW_PERIOD);
+        } else if self.stream.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -595,6 +1103,7 @@ impl eframe::App for DirectCastApp {
 impl Drop for DirectCastApp {
     fn drop(&mut self) {
         self.stop_stream();
+        self.save_scenes_when_idle(true);
     }
 }
 
@@ -604,13 +1113,13 @@ mod tests {
 
     #[test]
     fn fit_canvas_limits_by_height_on_wide_area() {
-        let s = fit_canvas(egui::vec2(2000.0, 720.0));
+        let s = fit_canvas(egui::vec2(2000.0, 720.0), Canvas::HD);
         assert_eq!(s, egui::vec2(1280.0, 720.0));
     }
 
     #[test]
     fn fit_canvas_limits_by_width_on_tall_area() {
-        let s = fit_canvas(egui::vec2(640.0, 2000.0));
+        let s = fit_canvas(egui::vec2(640.0, 2000.0), Canvas::HD);
         assert_eq!(s, egui::vec2(640.0, 360.0));
     }
 
@@ -623,7 +1132,13 @@ mod tests {
 
     #[test]
     fn fit_canvas_handles_empty_area() {
-        assert_eq!(fit_canvas(egui::vec2(0.0, 300.0)), egui::Vec2::ZERO);
-        assert_eq!(fit_canvas(egui::vec2(300.0, -1.0)), egui::Vec2::ZERO);
+        assert_eq!(
+            fit_canvas(egui::vec2(0.0, 300.0), Canvas::HD),
+            egui::Vec2::ZERO
+        );
+        assert_eq!(
+            fit_canvas(egui::vec2(300.0, -1.0), Canvas::HD),
+            egui::Vec2::ZERO
+        );
     }
 }

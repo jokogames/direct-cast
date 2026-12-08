@@ -5,7 +5,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::scene::SceneCollection;
+
 const CLIENT_ID_ENV: &str = "DIRECT_CAST_TWITCH_CLIENT_ID";
+
+/// The frame rates offered.
+pub const FPS_CHOICES: [u32; 2] = [30, 60];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoder {
@@ -29,6 +34,8 @@ pub struct Config {
     pub twitch_client_id: String,
     pub encoder: Encoder,
     pub video_bitrate_kbps: u32,
+    /// Frames per second of the stream (30 or 60).
+    pub fps: u32,
     /// Empty means auto-detect.
     pub ffmpeg_path: String,
 }
@@ -41,6 +48,7 @@ impl Default for Config {
                 .to_owned(),
             encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
+            fps: 30,
             ffmpeg_path: String::new(),
         }
     }
@@ -64,6 +72,9 @@ impl Config {
         let mut cfg: Config = toml_text
             .and_then(|s| toml::from_str(s).ok())
             .unwrap_or_default();
+        if !FPS_CHOICES.contains(&cfg.fps) {
+            cfg.fps = 30;
+        }
         if let Some(id) = env_client_id.map(str::trim).filter(|id| !id.is_empty()) {
             cfg.twitch_client_id = id.to_owned();
         }
@@ -85,6 +96,35 @@ impl Config {
     }
 }
 
+fn scenes_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("scenes.json"))
+}
+
+/// The saved scenes, or the test scene when there are none (or the file cannot be read).
+pub fn load_scenes() -> SceneCollection {
+    parse_scenes(
+        scenes_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .as_deref(),
+    )
+}
+
+pub fn parse_scenes(text: Option<&str>) -> SceneCollection {
+    text.and_then(|t| serde_json::from_str::<SceneCollection>(t).ok())
+        .map(SceneCollection::sanitize)
+        .unwrap_or_else(SceneCollection::with_test_scene)
+}
+
+pub fn save_scenes(scenes: &SceneCollection) -> Result<()> {
+    let path = scenes_path()?;
+    // Written aside then renamed, so a crash never leaves half a file.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(scenes)?)
+        .with_context(|| format!("écriture de {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("écriture de {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +141,19 @@ mod tests {
         let c = Config::parse(Some("encoder = \"X264\""), None);
         assert_eq!(c.encoder, Encoder::X264);
         assert_eq!(c.video_bitrate_kbps, 3000);
+    }
+
+    #[test]
+    fn unknown_fps_falls_back_to_30() {
+        assert_eq!(Config::parse(Some("fps = 25"), None).fps, 30);
+        assert_eq!(Config::parse(Some("fps = 60"), None).fps, 60);
+    }
+
+    #[test]
+    fn scenes_fall_back_to_the_test_scene() {
+        let test = SceneCollection::with_test_scene();
+        assert_eq!(parse_scenes(None).scenes, test.scenes);
+        assert_eq!(parse_scenes(Some("{not json")).scenes, test.scenes);
     }
 
     #[test]
@@ -127,6 +180,7 @@ mod tests {
             twitch_client_id: "abc".into(),
             encoder: Encoder::X264,
             video_bitrate_kbps: 4500,
+            fps: 60,
             ffmpeg_path: r"C:\ffmpeg\ffmpeg.exe".into(),
         };
         let text = toml::to_string_pretty(&c).unwrap();

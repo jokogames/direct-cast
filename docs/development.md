@@ -9,7 +9,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial).
+Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial), ou DejaVu sous Linux, où les tests passent aussi. Ceux qui lancent ffmpeg (mire, encodage d'une scène dans un fichier) ne font rien s'il n'est pas installé.
 
 CI et publication : voir [deploy.md](deploy.md).
 

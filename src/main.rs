@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod media;
 mod scene;
 mod stream;
 mod sync;

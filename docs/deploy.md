@@ -7,7 +7,7 @@ Tout part d'un tag `v*` poussé sur GitHub ; rien ne tourne sur les push de bran
 | Job | Machine | Étapes |
 |---|---|---|
 | **Build** | Windows | vérification du tag, `cargo fmt --check`, clippy sans warning, tests, build release, envoi de l'exécutable en artefact |
-| **Deploy** | Ubuntu | récupère l'exécutable, prépare la clé SSH, lance `deploy/deploy.sh` |
+| **Deploy** | Ubuntu | récupère l'exécutable, prépare la clé SSH, lance `deploy/deploy.sh`, puis publie la release GitHub du tag avec l'exécutable |
 
 Secrets du dépôt : `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY` (clé privée dédiée à ce dépôt).
 Variable facultative : `TWITCH_CLIENT_ID`, compilée dans l'exécutable pour que l'utilisateur n'ait pas à saisir de Client ID.

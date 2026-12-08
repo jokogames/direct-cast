@@ -4,24 +4,31 @@
 |---|---|
 | `main.rs` | Ouvre la fenêtre eframe. |
 | `app.rs` | Interface : barre du haut (compte), scènes et sources à gauche, diffusion à droite, aperçu au centre, journal ffmpeg en bas. |
-| `scene.rs` | Modèle (`SceneCollection` > `Scene` > `Source`) et compositeur CPU (`Renderer`) qui produit une image RGBA 1280×720. |
-| `stream.rs` | Lance ffmpeg, lui envoie les images à 30 i/s sur stdin, lit son journal. |
+| `scene.rs` | Modèle (`SceneCollection` > `Scene` > `Source`) et compositeur CPU (`Renderer`) qui produit une image RGBA à la taille du canevas (`Canvas`). |
+| `media.rs` | Pixels des sources raster : images décodées une fois et gardées, captures (écran, fenêtre, webcam, mire) filmées chacune par un processus ffmpeg ; liste des périphériques DirectShow. |
+| `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, y ouvre et mixe les entrées audio, lit son journal. |
 | `twitch.rs` | Connexion OAuth (device code), validation et renouvellement du jeton, clé de stream. |
-| `config.rs` | Réglages persistants (TOML dans le dossier de configuration de l'utilisateur). |
+| `config.rs` | Réglages persistants (`config.toml`) et scènes (`scenes.json`, écrit une seconde après la dernière modification et à la fermeture) dans le dossier de configuration de l'utilisateur. |
 | `sync.rs` | Verrous qui survivent à l'empoisonnement. |
 
 ## Threads
 
 - **UI** : egui. Ne fait jamais d'appel réseau ; reçoit les résultats des tâches de fond par un canal `mpsc` et redemande un rendu.
 - **Tâches de fond** : un thread par appel Twitch (connexion, restauration de session, récupération de la clé).
+- **Captures** : pour chaque chose filmée, un processus ffmpeg qui écrit des images RGBA brutes, un thread qui les lit et garde la dernière, un autre qui garde la fin de son journal pour expliquer un arrêt.
 - **Flux** : un thread compose et écrit les images dans stdin de ffmpeg, cadencé sur l'heure de départ ; un second lit stderr de ffmpeg pour le journal.
 
 ## Données
 
-La `SceneCollection` est partagée (`Arc<RwLock<…>>`) entre l'UI, qui l'édite, et le thread de flux, qui la lit. Chaque modification incrémente `revision` : l'aperçu et le flux ne recomposent l'image que si la révision a changé.
+La `SceneCollection` est partagée (`Arc<RwLock<…>>`) entre l'UI, qui l'édite, et le thread de flux, qui la lit. Chaque modification incrémente `revision` : l'aperçu et le flux ne recomposent l'image que si la révision a changé, ou si la scène active contient une capture visible (elle change d'elle-même). Pendant la diffusion, l'aperçu affiche l'image envoyée au lieu de la recomposer.
+
+Les captures sont partagées par ce qu'elles filment (deux sources sur la même webcam n'ouvrent qu'une capture) et tournent pour toutes les scènes, pour qu'un changement de scène soit immédiat. Elles livrent toujours des images à la taille du canevas, l'image réduite et entourée de bandes transparentes : la taille d'une image est connue avant qu'elle arrive. Le compositeur la place ensuite dans la boîte de sa source en gardant ses proportions.
 
 ## Pipeline vidéo
 
 ```
-SceneCollection ─► Renderer (CPU, RGBA) ─► stdin ffmpeg ─► h264_nvenc | libx264 + AAC (silence) ─► FLV/RTMP ─► Twitch
+captures ffmpeg (gdigrab, dshow) ─┐
+images ───────────────────────────┤
+SceneCollection ─► Renderer (CPU, RGBA) ─► stdin ffmpeg ─► h264_nvenc | libx264 ─┐
+entrées audio dshow ─► ffmpeg (volume, aresample, amix) ─► AAC ──────────────────┴─► FLV/RTMP ─► Twitch
 ```

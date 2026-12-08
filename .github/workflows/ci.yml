@@ -1,7 +1,8 @@
 name: CI
 
 # Runs only on a version tag (v*): checks and builds the Windows executable, then publishes it
-# with its download page at https://<DEPLOY_HOST>/direct-cast/ through deploy/deploy.sh.
+# with its download page at https://<DEPLOY_HOST>/direct-cast/ through deploy/deploy.sh, and makes
+# the GitHub release of the tag with the executable.
 #
 # Secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY (the machine is prepared once by deploy/setup.sh).
 # Variable, optional: TWITCH_CLIENT_ID, compiled into the executable so users need not paste it.
@@ -66,6 +67,8 @@ jobs:
     name: Deploy
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: deploy
       cancel-in-progress: false
@@ -103,3 +106,10 @@ jobs:
             --key ~/.ssh/deploy_key \
             --exe dist/direct-cast.exe \
             --version "${GITHUB_REF_NAME#v}"
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/direct-cast.exe \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
