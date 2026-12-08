@@ -23,3 +23,6 @@ La CI se connecte au serveur avec une clé propre à ce dépôt, sous l'utilisat
 
 ## Client ID compilé dans l'exécutable publié
 Un Client ID Twitch n'est pas un secret. Le compiler via la variable `TWITCH_CLIENT_ID` évite à l'utilisateur de créer sa propre application Twitch ; il peut toujours en saisir un autre.
+
+## Repli automatique sur x264
+Les builds récents de ffmpeg exigent un pilote NVIDIA récent pour NVENC, que des GPU plus anciens ne reçoivent plus. Au démarrage du flux, un court encodage de test vérifie que NVENC s'ouvre vraiment ; sinon la diffusion part en x264 et l'interface le signale.
