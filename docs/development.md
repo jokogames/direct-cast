@@ -11,4 +11,6 @@ cargo clippy --all-targets -- -D warnings
 
 Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial).
 
+CI et publication : voir [deploy.md](deploy.md).
+
 Règles du dépôt : code, commentaires et commits en anglais ; textes de l'interface en français ; pas de `unwrap()`/`expect()` hors tests ; pas d'`unsafe`.

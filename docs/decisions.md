@@ -17,3 +17,9 @@ Plutôt qu'un fichier en clair dans le dossier de configuration.
 
 ## Piste audio silencieuse
 Twitch attend une piste audio. Une source `anullsrc` en tient lieu tant qu'il n'y a pas de sources audio.
+
+## Déploiement sous un utilisateur dédié
+La CI se connecte au serveur avec une clé propre à ce dépôt, sous l'utilisateur `direct-cast`, qui ne peut écrire que dans le dossier du site. Une fuite de la clé ne donne donc pas la main sur la machine.
+
+## Client ID compilé dans l'exécutable publié
+Un Client ID Twitch n'est pas un secret. Le compiler via la variable `TWITCH_CLIENT_ID` évite à l'utilisateur de créer sa propre application Twitch ; il peut toujours en saisir un autre.

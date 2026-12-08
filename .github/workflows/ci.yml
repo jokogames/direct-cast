@@ -1,0 +1,105 @@
+name: CI
+
+# Runs only on a version tag (v*): checks and builds the Windows executable, then publishes it
+# with its download page at https://<DEPLOY_HOST>/direct-cast/ through deploy/deploy.sh.
+#
+# Secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY (the machine is prepared once by deploy/setup.sh).
+# Variable, optional: TWITCH_CLIENT_ID, compiled into the executable so users need not paste it.
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-windows-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: build-windows-
+
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          fi
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        env:
+          DIRECT_CAST_TWITCH_CLIENT_ID: ${{ vars.TWITCH_CLIENT_ID }}
+        run: cargo build --locked --release
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-cast
+          path: target/release/direct-cast.exe
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download the executable
+        uses: actions/download-artifact@v4
+        with:
+          name: direct-cast
+          path: dist
+
+      - name: Set up the SSH key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY secrets are all required."
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -T 15 "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+      - name: Publish
+        run: |
+          bash deploy/deploy.sh \
+            --host "$DEPLOY_HOST" \
+            --user "$DEPLOY_USER" \
+            --key ~/.ssh/deploy_key \
+            --exe dist/direct-cast.exe \
+            --version "${GITHUB_REF_NAME#v}"
