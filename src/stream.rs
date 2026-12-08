@@ -1,0 +1,340 @@
+//! Output: renders frames at a fixed rate and pipes them into ffmpeg, which encodes
+//! (H.264 + AAC) and pushes the stream over RTMP.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Encoder;
+use crate::scene::{FPS, HEIGHT, Renderer, SceneCollection, WIDTH};
+use crate::sync::{lock, read};
+
+const LOG_CAPACITY: usize = 200;
+const MASKED_URL: &str = "rtmp://…/[clé masquée]";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Configured path first, then next to the executable, then PATH.
+pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if !configured.trim().is_empty() {
+        candidates.push(PathBuf::from(configured.trim()));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(PathBuf::from))
+    {
+        candidates.push(dir.join("ffmpeg.exe"));
+        candidates.push(dir.join("ffmpeg").join("ffmpeg.exe"));
+    }
+    candidates.push(PathBuf::from("ffmpeg"));
+    candidates.into_iter().find(|p| {
+        hidden(Command::new(p).arg("-version"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+pub struct StreamSettings {
+    pub ffmpeg: PathBuf,
+    pub encoder: Encoder,
+    pub bitrate_kbps: u32,
+    /// Contains the stream key: never display it.
+    pub url: String,
+}
+
+#[derive(Default)]
+pub struct StreamStats {
+    pub frames: AtomicU64,
+    pub stopped: AtomicBool,
+    pub log: Mutex<VecDeque<String>>,
+    pub error: Mutex<Option<String>>,
+}
+
+impl StreamStats {
+    fn push_log(&self, line: String) {
+        let mut log = lock(&self.log);
+        if log.len() >= LOG_CAPACITY {
+            log.pop_front();
+        }
+        log.push_back(line);
+    }
+}
+
+fn mask_secret(line: &str, secret_url: &str) -> String {
+    if secret_url.is_empty() {
+        line.to_owned()
+    } else {
+        line.replace(secret_url, MASKED_URL)
+    }
+}
+
+pub struct Stream {
+    pub stats: Arc<StreamStats>,
+    pub started: Instant,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Stream {
+    pub fn start(settings: StreamSettings, scenes: Arc<RwLock<SceneCollection>>) -> Result<Self> {
+        let renderer = Renderer::new()?;
+        let mut child = hidden(Command::new(&settings.ffmpeg).args(ffmpeg_args(&settings)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("lancement de ffmpeg impossible")?;
+        let stdin = child.stdin.take().context("stdin ffmpeg")?;
+        let stderr = child.stderr.take().context("stderr ffmpeg")?;
+
+        let stats = Arc::new(StreamStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        {
+            let stats = stats.clone();
+            let secret = settings.url.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    stats.push_log(mask_secret(&line, &secret));
+                }
+            });
+        }
+
+        let worker = {
+            let stats = stats.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let res = frame_loop(stdin, &renderer, &scenes, &stats, &stop);
+                let status = finish(child, &stop);
+                let err = match (res, status) {
+                    (Err(e), _) => Some(format!("{e:#}")),
+                    (Ok(()), Err(e)) => Some(e),
+                    _ => None,
+                };
+                if let Some(e) = err.filter(|_| !stop.load(Ordering::Relaxed)) {
+                    *lock(&stats.error) = Some(e);
+                }
+                stats.stopped.store(true, Ordering::Relaxed);
+            })
+        };
+
+        Ok(Self {
+            stats,
+            started: Instant::now(),
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn ffmpeg_args(s: &StreamSettings) -> Vec<String> {
+    let b = s.bitrate_kbps;
+    let mut a: Vec<String> = Vec::new();
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|x| x.to_string()));
+    push(&["-hide_banner", "-loglevel", "warning", "-stats_period", "5"]);
+    push(&[
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{WIDTH}x{HEIGHT}"),
+    ]);
+    push(&["-framerate", &FPS.to_string(), "-i", "-"]);
+    // Twitch expects an audio track; silence until audio sources exist.
+    push(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=48000",
+    ]);
+    push(&["-map", "0:v", "-map", "1:a"]);
+    match s.encoder {
+        Encoder::Nvenc => push(&[
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-tune",
+            "ll",
+            "-rc",
+            "cbr",
+            "-bf",
+            "0",
+        ]),
+        Encoder::X264 => push(&[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "zerolatency",
+            "-x264-params",
+            "nal-hrd=cbr",
+        ]),
+    }
+    push(&[
+        "-pix_fmt",
+        "yuv420p",
+        "-profile:v",
+        "high",
+        "-g",
+        &(FPS * 2).to_string(),
+    ]);
+    push(&["-b:v", &format!("{b}k"), "-maxrate", &format!("{b}k")]);
+    push(&["-bufsize", &format!("{}k", b * 2)]);
+    push(&["-c:a", "aac", "-b:a", "128k", "-ar", "48000"]);
+    push(&["-f", "flv", &s.url]);
+    a
+}
+
+fn frame_loop(
+    mut stdin: ChildStdin,
+    renderer: &Renderer,
+    scenes: &RwLock<SceneCollection>,
+    stats: &StreamStats,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let frame_dur = Duration::from_secs_f64(1.0 / f64::from(FPS));
+    let start = Instant::now();
+    let mut buf = Vec::new();
+    let mut rendered_rev = 0;
+    let mut n: u32 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        {
+            let sc = read(scenes);
+            if sc.revision != rendered_rev {
+                renderer.render(sc.active_scene(), &mut buf);
+                rendered_rev = sc.revision;
+            }
+        }
+        if stdin.write_all(&buf).is_err() {
+            bail!("ffmpeg s'est arrêté (voir le journal)");
+        }
+        n += 1;
+        stats.frames.store(u64::from(n), Ordering::Relaxed);
+        // Pace against the start time, not the previous frame, so delays do not accumulate.
+        if let Some(wait) = (start + frame_dur * n).checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
+    // Closing stdin lets ffmpeg flush and end the RTMP session cleanly.
+    drop(stdin);
+    Ok(())
+}
+
+fn finish(mut child: Child, stop: &AtomicBool) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() || stop.load(Ordering::Relaxed) => return Ok(()),
+            Ok(Some(st)) => return Err(format!("ffmpeg a quitté avec le code {:?}", st.code())),
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(encoder: Encoder) -> StreamSettings {
+        StreamSettings {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            encoder,
+            bitrate_kbps: 4000,
+            url: "rtmp://live.twitch.tv/app/live_secret".into(),
+        }
+    }
+
+    fn value_after(args: &[String], flag: &str) -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1).cloned())
+    }
+
+    #[test]
+    fn args_select_encoder() {
+        let nv = ffmpeg_args(&settings(Encoder::Nvenc));
+        assert_eq!(value_after(&nv, "-c:v").as_deref(), Some("h264_nvenc"));
+        let x = ffmpeg_args(&settings(Encoder::X264));
+        assert_eq!(value_after(&x, "-c:v").as_deref(), Some("libx264"));
+    }
+
+    #[test]
+    fn args_match_canvas_and_bitrate() {
+        let a = ffmpeg_args(&settings(Encoder::Nvenc));
+        assert_eq!(value_after(&a, "-s"), Some(format!("{WIDTH}x{HEIGHT}")));
+        assert_eq!(value_after(&a, "-b:v").as_deref(), Some("4000k"));
+        assert_eq!(value_after(&a, "-bufsize").as_deref(), Some("8000k"));
+        assert_eq!(value_after(&a, "-g"), Some((FPS * 2).to_string()));
+    }
+
+    #[test]
+    fn args_end_with_flv_output_url() {
+        let a = ffmpeg_args(&settings(Encoder::X264));
+        assert_eq!(
+            &a[a.len() - 3..],
+            ["-f", "flv", "rtmp://live.twitch.tv/app/live_secret"]
+        );
+    }
+
+    #[test]
+    fn secret_url_is_masked_in_logs() {
+        let url = "rtmp://live.twitch.tv/app/live_secret";
+        let masked = mask_secret(&format!("[flv] error writing to {url}"), url);
+        assert!(!masked.contains("live_secret"));
+        assert!(masked.contains(MASKED_URL));
+        assert_eq!(mask_secret("plain", ""), "plain");
+    }
+
+    #[test]
+    fn log_keeps_only_latest_lines() {
+        let s = StreamStats::default();
+        for i in 0..LOG_CAPACITY + 5 {
+            s.push_log(i.to_string());
+        }
+        let log = lock(&s.log);
+        assert_eq!(log.len(), LOG_CAPACITY);
+        assert_eq!(log.front().map(String::as_str), Some("5"));
+    }
+}

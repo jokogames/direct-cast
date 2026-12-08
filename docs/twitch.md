@@ -1,0 +1,27 @@
+# Twitch
+
+## Application côté Twitch
+
+Sur https://dev.twitch.tv/console/apps (la double authentification du compte est obligatoire) :
+
+- **OAuth Redirect URLs** : `http://localhost` (exigé par le formulaire, inutilisé par le device flow) ;
+- **Category** : Broadcaster Suite ;
+- **Client Type** : **Public**, indispensable pour le device flow sans secret.
+
+Seul le Client ID est nécessaire. Il se saisit au premier lancement, ou via la variable d'environnement `DIRECT_CAST_TWITCH_CLIENT_ID` (à l'exécution ou à la compilation).
+
+## Connexion
+
+Device Code Grant Flow :
+
+1. `POST id.twitch.tv/oauth2/device` avec le Client ID et le scope `channel:read:stream_key`.
+2. La page de validation s'ouvre dans le navigateur ; l'app affiche le code à vérifier.
+3. L'app interroge `POST id.twitch.tv/oauth2/token` à l'intervalle indiqué (`authorization_pending`, `slow_down`).
+
+Les jetons sont rangés dans le Gestionnaire d'identification Windows. Au démarrage ils sont validés (`/oauth2/validate`) et renouvelés si besoin. Les refresh tokens d'un client public sont à usage unique : le nouveau jeton est enregistré immédiatement.
+
+## Diffusion
+
+La clé est récupérée à chaque démarrage via `GET helix/streams/key`, puis envoyée à `rtmp://live.twitch.tv/app/<clé>` (serveur d'ingestion choisi automatiquement par Twitch). La clé n'apparaît jamais dans l'interface : elle est masquée dans le journal ffmpeg.
+
+Réglages actuels : 1280×720, 30 i/s, GOP 2 s, CBR (3000 kb/s par défaut), AAC 128 kb/s silencieux.
