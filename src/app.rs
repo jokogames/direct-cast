@@ -49,6 +49,7 @@ pub struct DirectCastApp {
     stream: Option<Stream>,
     stream_starting: bool,
     stream_error: Option<String>,
+    stream_notice: Option<String>,
     show_log: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -86,6 +87,7 @@ impl DirectCastApp {
             stream: None,
             stream_starting: false,
             stream_error: renderer.as_ref().err().map(|e| e.to_string()),
+            stream_notice: None,
             renderer: renderer.ok(),
             show_log: false,
             tx,
@@ -175,6 +177,7 @@ impl DirectCastApp {
             return;
         }
         self.stream_error = None;
+        self.stream_notice = None;
         self.stream_starting = true;
         let client_id = self.config.twitch_client_id.clone();
         let tokens = tokens.clone();
@@ -199,9 +202,15 @@ impl DirectCastApp {
             );
             return;
         };
+        let (encoder, fell_back) =
+            stream::resolve_encoder(self.config.encoder, || stream::nvenc_works(&ffmpeg));
+        self.stream_notice = fell_back.then(|| {
+            "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264."
+                .into()
+        });
         let settings = StreamSettings {
             ffmpeg,
-            encoder: self.config.encoder,
+            encoder,
             bitrate_kbps: self.config.video_bitrate_kbps,
             url,
         };
@@ -438,6 +447,9 @@ impl DirectCastApp {
                 secs % 60
             ));
             ui.label(format!("Images envoyées : {frames}"));
+        }
+        if let Some(n) = &self.stream_notice {
+            ui.small(n);
         }
         if let Some(e) = &self.stream_error {
             ui.colored_label(WARN, e);

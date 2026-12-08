@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -52,6 +52,37 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
             .status()
             .is_ok_and(|s| s.success())
     })
+}
+
+/// Encodes a few frames for real: ffmpeg listing h264_nvenc says nothing about the driver,
+/// which recent ffmpeg builds require to be newer than some GPUs can get.
+pub fn nvenc_works(ffmpeg: &Path) -> bool {
+    hidden(Command::new(ffmpeg).args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=256x144:r=30:d=0.2",
+        "-c:v",
+        "h264_nvenc",
+        "-f",
+        "null",
+        "-",
+    ]))
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success())
+}
+
+/// The encoder to use and whether it differs from the one asked for.
+pub fn resolve_encoder(wanted: Encoder, nvenc_ok: impl FnOnce() -> bool) -> (Encoder, bool) {
+    match wanted {
+        Encoder::Nvenc if !nvenc_ok() => (Encoder::X264, true),
+        e => (e, false),
+    }
 }
 
 pub struct StreamSettings {
@@ -336,5 +367,35 @@ mod tests {
         let log = lock(&s.log);
         assert_eq!(log.len(), LOG_CAPACITY);
         assert_eq!(log.front().map(String::as_str), Some("5"));
+    }
+
+    #[test]
+    fn nvenc_kept_when_it_works() {
+        assert_eq!(
+            resolve_encoder(Encoder::Nvenc, || true),
+            (Encoder::Nvenc, false)
+        );
+    }
+
+    #[test]
+    fn nvenc_falls_back_to_x264() {
+        assert_eq!(
+            resolve_encoder(Encoder::Nvenc, || false),
+            (Encoder::X264, true)
+        );
+    }
+
+    #[test]
+    fn x264_never_probes_nvenc() {
+        let probe = || panic!("probed");
+        assert_eq!(
+            resolve_encoder(Encoder::X264, probe),
+            (Encoder::X264, false)
+        );
+    }
+
+    #[test]
+    fn nvenc_probe_fails_without_ffmpeg() {
+        assert!(!nvenc_works(Path::new("no-such-ffmpeg-binary")));
     }
 }
