@@ -56,6 +56,11 @@ pub struct DirectCastApp {
     ctx: egui::Context,
 }
 
+/// A built-in or saved Client ID makes the field an advanced option.
+fn needs_client_id(known: &str) -> bool {
+    known.trim().is_empty()
+}
+
 /// Largest 16:9 size fitting in `avail`.
 fn fit_canvas(avail: egui::Vec2) -> egui::Vec2 {
     let ratio = WIDTH as f32 / HEIGHT as f32;
@@ -499,12 +504,23 @@ impl DirectCastApp {
                 } else {
                     ui.label("Connecte ton compte Twitch pour pouvoir diffuser.");
                     ui.add_space(6.0);
-                    ui.label("Client ID de ton application Twitch :");
-                    ui.text_edit_singleline(&mut self.client_id_input);
-                    ui.hyperlink_to(
-                        "Console développeur Twitch",
-                        "https://dev.twitch.tv/console/apps",
-                    );
+                    let input = &mut self.client_id_input;
+                    let mut client_id_field = |ui: &mut egui::Ui| {
+                        ui.label("Client ID de ton application Twitch :");
+                        ui.text_edit_singleline(input);
+                        ui.hyperlink_to(
+                            "Console développeur Twitch",
+                            "https://dev.twitch.tv/console/apps",
+                        );
+                    };
+                    if needs_client_id(&self.config.twitch_client_id) {
+                        client_id_field(ui);
+                    } else {
+                        ui.collapsing(
+                            "Avancé : utiliser une autre application Twitch",
+                            client_id_field,
+                        );
+                    }
                     ui.add_space(6.0);
                     let ok = !self.client_id_input.trim().is_empty();
                     start = ui
@@ -596,6 +612,13 @@ mod tests {
     fn fit_canvas_limits_by_width_on_tall_area() {
         let s = fit_canvas(egui::vec2(640.0, 2000.0));
         assert_eq!(s, egui::vec2(640.0, 360.0));
+    }
+
+    #[test]
+    fn client_id_field_only_needed_when_unknown() {
+        assert!(needs_client_id(""));
+        assert!(needs_client_id("   "));
+        assert!(!needs_client_id("abc123"));
     }
 
     #[test]
