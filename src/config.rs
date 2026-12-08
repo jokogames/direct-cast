@@ -47,7 +47,7 @@ impl Default for Config {
 }
 
 pub fn data_dir() -> Result<PathBuf> {
-    let dirs = directories::ProjectDirs::from("xyz", "Primo", "DirectCast")
+    let dirs = directories::ProjectDirs::from("com", "Joko Games", "DirectCast")
         .context("impossible de déterminer le dossier de données")?;
     let dir = dirs.config_dir().to_path_buf();
     std::fs::create_dir_all(&dir)?;

@@ -73,7 +73,13 @@
   }
   .hash { word-break: break-all; font-size: .8rem; }
   a { color: var(--accent); }
-  footer { color: var(--muted); font-size: .85rem; margin-top: 2rem; text-align: center; }
+  footer {
+    color: var(--muted); font-size: .85rem; margin-top: 2.5rem;
+    display: flex; flex-direction: column; align-items: center; gap: .9rem;
+  }
+  .joko { display: inline-flex; flex-direction: column; align-items: center; line-height: 1; color: var(--text); text-decoration: none; }
+  .joko-name { font-size: 1.6rem; font-weight: 800; letter-spacing: .08em; }
+  .joko-sub { font-size: .75rem; letter-spacing: .3em; color: var(--muted); margin-top: .2rem; }
 </style>
 </head>
 <body>
@@ -120,7 +126,11 @@
   </section>
 
   <footer>
-    <a href="https://github.com/primo-games/direct-cast">Code source sur GitHub</a>
+    <a class="joko" href="https://jokogames.com/" aria-label="Joko Games">
+      <span class="joko-name">JOKO</span>
+      <span class="joko-sub">games</span>
+    </a>
+    <a href="https://github.com/jokogames/direct-cast">Code source sur GitHub</a>
   </footer>
 </main>
 </body>
