@@ -7,7 +7,7 @@ Tout part d'un tag `v*` poussé sur GitHub ; rien ne tourne sur les push de bran
 | Job | Machine | Étapes |
 |---|---|---|
 | **Build** | Windows | vérification du tag, `cargo fmt --check`, clippy sans warning, tests, build release, envoi de l'exécutable en artefact |
-| **Deploy** | Ubuntu | récupère l'exécutable, prépare la clé SSH, lance `deploy/deploy.sh`, puis publie la release GitHub du tag avec l'exécutable |
+| **Deploy** | Ubuntu | récupère l'exécutable, prépare la clé SSH, publie la release GitHub du tag avec l'exécutable (marquée « latest »), puis lance `deploy/deploy.sh` ; le bouton de la page pointe vers `releases/latest/download/direct-cast.exe` |
 
 Secrets du dépôt : `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY` (clé privée dédiée à ce dépôt).
 Variable facultative : `TWITCH_CLIENT_ID`, compilée dans l'exécutable pour que l'utilisateur n'ait pas à saisir de Client ID.
