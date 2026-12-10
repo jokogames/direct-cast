@@ -1,5 +1,6 @@
 //! Main window.
 
+use crate::lang::t;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -80,13 +81,13 @@ const PREVIEW_PERIOD: Duration = Duration::from_millis(33);
 
 fn kind_label(kind: &SourceKind) -> &'static str {
     match kind {
-        SourceKind::Text { .. } => "texte",
+        SourceKind::Text { .. } => t("text", "texte"),
         SourceKind::Image { .. } => "image",
         SourceKind::Capture { device } => match device {
-            CaptureDevice::Screen { .. } => "écran",
-            CaptureDevice::Window { .. } => "fenêtre",
+            CaptureDevice::Screen { .. } => t("screen", "écran"),
+            CaptureDevice::Window { .. } => t("window", "fenêtre"),
             CaptureDevice::Webcam { .. } => "webcam",
-            CaptureDevice::TestPattern => "mire",
+            CaptureDevice::TestPattern => t("test pattern", "mire"),
         },
         SourceKind::Audio { .. } => "audio",
     }
@@ -110,7 +111,7 @@ fn pick_image() -> Option<String> {
 fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[String]) -> bool {
     let mut changed = false;
     let shown = if value.is_empty() {
-        "(aucun)".to_owned()
+        t("(none)", "(aucun)").to_owned()
     } else {
         value.clone()
     };
@@ -122,7 +123,7 @@ fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[S
                 changed |= ui.selectable_value(value, o.clone(), o).changed();
             }
             if options.is_empty() {
-                ui.weak("Aucun périphérique trouvé");
+                ui.weak(t("No device found", "Aucun périphérique trouvé"));
             }
         });
     changed
@@ -301,7 +302,8 @@ impl DirectCastApp {
             return;
         };
         if self.renderer.is_none() {
-            self.stream_error = Some("aucune police système trouvée".into());
+            self.stream_error =
+                Some(t("no system font found", "aucune police système trouvée").into());
             return;
         }
         self.stream_error = None;
@@ -329,7 +331,7 @@ impl DirectCastApp {
         }
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.stream_error = Some(
-                "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg) puis relance Direct Cast."
+                t("ffmpeg not found. Install it (winget install Gyan.FFmpeg), then restart Direct Cast.", "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg) puis relance Direct Cast.")
                     .into(),
             );
             return;
@@ -337,7 +339,7 @@ impl DirectCastApp {
         let (encoder, fell_back) =
             stream::resolve_encoder(self.config.encoder, || stream::nvenc_works(&ffmpeg));
         self.stream_notice = fell_back.then(|| {
-            "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264."
+            t("NVENC unavailable (NVIDIA driver too old for this ffmpeg): streaming with x264.", "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264.")
                 .into()
         });
         let (canvas, audio) = {
@@ -412,7 +414,8 @@ impl DirectCastApp {
             .filter(|s| s.stats.stopped.load(Ordering::Relaxed))
             .map(|s| lock(&s.stats.error).clone());
         if let Some(err) = ended {
-            self.stream_error = Some(err.unwrap_or_else(|| "le flux s'est arrêté".into()));
+            self.stream_error =
+                Some(err.unwrap_or_else(|| t("the stream stopped", "le flux s'est arrêté").into()));
             self.show_log = true;
             self.stop_stream();
         }
@@ -548,14 +551,18 @@ impl DirectCastApp {
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| match &self.auth {
                     Auth::LoggedIn { account, .. } => {
-                        logout = ui.button("Se déconnecter").clicked();
-                        ui.label(format!("Connecté : {}", account.login));
+                        logout = ui.button(t("Log out", "Se déconnecter")).clicked();
+                        ui.label(format!(
+                            "{} {}",
+                            t("Connected:", "Connecté :"),
+                            account.login
+                        ));
                     }
                     Auth::Checking => {
                         ui.spinner();
                     }
                     _ => {
-                        ui.label("Non connecté");
+                        ui.label(t("Not connected", "Non connecté"));
                     }
                 },
             );
@@ -570,7 +577,7 @@ impl DirectCastApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut sc = write(&scenes);
             let mut changed = false;
-            ui.heading("Scènes");
+            ui.heading(t("Scenes", "Scènes"));
             let active = sc.active;
             for i in 0..sc.scenes.len() {
                 if ui
@@ -584,16 +591,20 @@ impl DirectCastApp {
                 }
             }
             ui.horizontal(|ui| {
-                if ui.button("＋").on_hover_text("Nouvelle scène").clicked() {
+                if ui
+                    .button("＋")
+                    .on_hover_text(t("New scene", "Nouvelle scène"))
+                    .clicked()
+                {
                     let name = sc.fresh_name("Scène");
                     sc.scenes.push(Scene::empty(name));
                     sc.active = sc.scenes.len() - 1;
                     self.selected_source = 0;
                     changed = true;
                 }
-                if ui.button("Dupliquer").clicked() {
+                if ui.button(t("Duplicate", "Dupliquer")).clicked() {
                     let mut copy = sc.active_scene().clone();
-                    copy.name = sc.fresh_name(&format!("{} copie", copy.name));
+                    copy.name = sc.fresh_name(&format!("{} {}", copy.name, t("copy", "copie")));
                     let at = sc.active + 1;
                     sc.scenes.insert(at, copy);
                     sc.active = at;
@@ -601,7 +612,7 @@ impl DirectCastApp {
                 }
                 let can_delete = sc.scenes.len() > 1;
                 if ui
-                    .add_enabled(can_delete, egui::Button::new("Supprimer"))
+                    .add_enabled(can_delete, egui::Button::new(t("Delete", "Supprimer")))
                     .clicked()
                 {
                     let at = sc.active;
@@ -612,13 +623,13 @@ impl DirectCastApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Nom");
+                ui.label(t("Name", "Nom"));
                 changed |= ui
                     .text_edit_singleline(&mut sc.active_scene_mut().name)
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Fond");
+                ui.label(t("Background", "Fond"));
                 changed |= ui
                     .color_edit_button_srgba_unmultiplied(&mut sc.active_scene_mut().background)
                     .changed();
@@ -626,7 +637,10 @@ impl DirectCastApp {
 
             ui.separator();
             ui.heading("Sources");
-            ui.small("Dessinées de haut en bas : la dernière passe devant.");
+            ui.small(t(
+                "Drawn from top to bottom: the last one is in front.",
+                "Dessinées de haut en bas : la dernière passe devant.",
+            ));
             let canvas = sc.canvas;
             let scene = sc.active_scene_mut();
             for (i, src) in scene.sources.iter_mut().enumerate() {
@@ -642,16 +656,16 @@ impl DirectCastApp {
                 });
             }
             ui.horizontal(|ui| {
-                ui.menu_button("＋ Ajouter", |ui| {
+                ui.menu_button(t("＋ Add", "＋ Ajouter"), |ui| {
                     let mut add = |src: Source| {
                         scene.sources.push(src);
                         self.selected_source = scene.sources.len() - 1;
                         changed = true;
                     };
-                    if ui.button("Texte").clicked() {
+                    if ui.button(t("Text", "Texte")).clicked() {
                         add(Source::text("Texte", canvas));
                     }
-                    if ui.button("Image…").clicked() {
+                    if ui.button(t("Image…", "Image…")).clicked() {
                         let path = pick_image().unwrap_or_default();
                         add(Source::new("Image", SourceKind::Image { path }, canvas));
                     }
@@ -687,7 +701,7 @@ impl DirectCastApp {
                 let i = self.selected_source;
                 if ui
                     .add_enabled(i > 0 && i < n, egui::Button::new("⏶"))
-                    .on_hover_text("Vers l'arrière")
+                    .on_hover_text(t("Backward", "Vers l'arrière"))
                     .clicked()
                 {
                     scene.sources.swap(i, i - 1);
@@ -696,7 +710,7 @@ impl DirectCastApp {
                 }
                 if ui
                     .add_enabled(i + 1 < n, egui::Button::new("⏷"))
-                    .on_hover_text("Vers l'avant")
+                    .on_hover_text(t("Forward", "Vers l'avant"))
                     .clicked()
                 {
                     scene.sources.swap(i, i + 1);
@@ -704,7 +718,7 @@ impl DirectCastApp {
                     changed = true;
                 }
                 if ui
-                    .add_enabled(i < n, egui::Button::new("Supprimer"))
+                    .add_enabled(i < n, egui::Button::new(t("Delete", "Supprimer")))
                     .clicked()
                 {
                     scene.sources.remove(i);
@@ -725,38 +739,41 @@ impl DirectCastApp {
     /// The selected source's settings; true when something changed.
     fn source_properties(&mut self, ui: &mut egui::Ui, src: &mut Source, canvas: Canvas) -> bool {
         let mut changed = false;
-        ui.label(egui::RichText::new("Propriétés").strong());
+        ui.label(egui::RichText::new(t("Properties", "Propriétés")).strong());
         ui.horizontal(|ui| {
-            ui.label("Nom");
+            ui.label(t("Name", "Nom"));
             changed |= ui.text_edit_singleline(&mut src.name).changed();
         });
         match &mut src.kind {
             SourceKind::Text { text, size, color } => {
-                ui.label("Texte");
+                ui.label(t("Text", "Texte"));
                 changed |= ui.text_edit_singleline(text).changed();
                 changed |= ui
-                    .add(egui::Slider::new(size, 12.0..=canvas.height as f32 * 0.6).text("Taille"))
+                    .add(
+                        egui::Slider::new(size, 12.0..=canvas.height as f32 * 0.6)
+                            .text(t("Size", "Taille")),
+                    )
                     .changed();
                 ui.horizontal(|ui| {
-                    ui.label("Couleur");
+                    ui.label(t("Color", "Couleur"));
                     changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
                 });
             }
             SourceKind::Image { path } => {
                 ui.label(if path.is_empty() {
-                    "Aucun fichier".to_owned()
+                    t("No file", "Aucun fichier").to_owned()
                 } else {
                     file_name(path)
                 })
                 .on_hover_text(path.as_str());
                 ui.horizontal(|ui| {
-                    if ui.button("Choisir…").clicked()
+                    if ui.button(t("Choose…", "Choisir…")).clicked()
                         && let Some(p) = pick_image()
                     {
                         *path = p;
                         changed = true;
                     }
-                    if ui.button("Recharger").clicked() {
+                    if ui.button(t("Reload", "Recharger")).clicked() {
                         self.media.reload_image(path);
                         changed = true;
                     }
@@ -769,20 +786,26 @@ impl DirectCastApp {
                 changed |= self.capture_properties(ui, device);
                 if let Some(e) = self.media.capture_error(device) {
                     ui.colored_label(WARN, e);
-                    if ui.button("Relancer la capture").clicked() {
+                    if ui
+                        .button(t("Restart the capture", "Relancer la capture"))
+                        .clicked()
+                    {
                         self.media.restart_capture(device);
                     }
                 }
             }
             SourceKind::Audio { device, volume } => {
-                changed |= device_combo(ui, "Entrée", device, &self.devices.audio);
+                changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
                 changed |= ui
                     .add(egui::Slider::new(volume, 0.0..=2.0).text("Volume"))
                     .changed();
                 ui.small(
-                    "Mixée dans le stream à son démarrage, si elle est visible dans la scène active.",
+                    t("Mixed into the stream when it starts, if it is visible in the active scene.", "Mixée dans le stream à son démarrage, si elle est visible dans la scène active."),
                 );
-                if ui.small_button("Actualiser la liste").clicked() {
+                if ui
+                    .small_button(t("Refresh the list", "Actualiser la liste"))
+                    .clicked()
+                {
                     self.refresh_devices();
                 }
                 return changed;
@@ -791,12 +814,14 @@ impl DirectCastApp {
         if src.kind.is_raster() {
             let (w, h) = (canvas.width as f32, canvas.height as f32);
             changed |= ui
-                .add(egui::Slider::new(&mut src.width, 16.0..=w * 2.0).text("Largeur"))
+                .add(egui::Slider::new(&mut src.width, 16.0..=w * 2.0).text(t("Width", "Largeur")))
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut src.height, 16.0..=h * 2.0).text("Hauteur"))
+                .add(
+                    egui::Slider::new(&mut src.height, 16.0..=h * 2.0).text(t("Height", "Hauteur")),
+                )
                 .changed();
-            if ui.button("Plein cadre").clicked() {
+            if ui.button(t("Full frame", "Plein cadre")).clicked() {
                 (src.x, src.y, src.width, src.height) = (w / 2.0, h / 2.0, w, h);
                 changed = true;
             }
@@ -807,7 +832,10 @@ impl DirectCastApp {
         changed |= ui
             .add(egui::Slider::new(&mut src.y, 0.0..=canvas.height as f32).text("Y"))
             .changed();
-        ui.small("Astuce : fais glisser la source dans l'aperçu.");
+        ui.small(t(
+            "Tip: drag the source in the preview.",
+            "Astuce : fais glisser la source dans l'aperçu.",
+        ));
         changed
     }
 
@@ -816,7 +844,10 @@ impl DirectCastApp {
         match device {
             CaptureDevice::Screen { region } => {
                 let mut zone = region.is_some();
-                if ui.checkbox(&mut zone, "Seulement une zone").changed() {
+                if ui
+                    .checkbox(&mut zone, t("Only an area", "Seulement une zone"))
+                    .changed()
+                {
                     *region = zone.then_some([0, 0, 1280, 720]);
                     changed = true;
                 }
@@ -840,7 +871,7 @@ impl DirectCastApp {
                 }
             }
             CaptureDevice::Window { title } => {
-                ui.label("Titre exact de la fenêtre");
+                ui.label(t("Exact window title", "Titre exact de la fenêtre"));
                 // Applied when the field is left, so ffmpeg is not restarted at every key.
                 let id = ui.make_persistent_id("window-title");
                 let mut buf = ui
@@ -858,20 +889,26 @@ impl DirectCastApp {
                 }
             }
             CaptureDevice::Webcam { name } => {
-                changed |= device_combo(ui, "Caméra", name, &self.devices.video);
-                if ui.small_button("Actualiser la liste").clicked() {
+                changed |= device_combo(ui, t("Camera", "Caméra"), name, &self.devices.video);
+                if ui
+                    .small_button(t("Refresh the list", "Actualiser la liste"))
+                    .clicked()
+                {
                     self.refresh_devices();
                 }
             }
             CaptureDevice::TestPattern => {
-                ui.small("Une image animée produite par ffmpeg, pour essayer.");
+                ui.small(t(
+                    "A moving picture made by ffmpeg, to try things out.",
+                    "Une image animée produite par ffmpeg, pour essayer.",
+                ));
             }
         }
         changed
     }
 
     fn controls_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Diffusion");
+        ui.heading(t("Streaming", "Diffusion"));
         let live = self.stream.is_some();
         let logged = matches!(self.auth, Auth::LoggedIn { .. });
         let mut save = false;
@@ -879,7 +916,7 @@ impl DirectCastApp {
         ui.add_enabled_ui(!live && !self.stream_starting, |ui| {
             let current = read(&self.scenes).canvas;
             let mut canvas = current;
-            egui::ComboBox::from_label("Résolution")
+            egui::ComboBox::from_label(t("Resolution", "Résolution"))
                 .selected_text(canvas.label())
                 .show_ui(ui, |ui| {
                     for c in Canvas::PRESETS {
@@ -889,7 +926,7 @@ impl DirectCastApp {
             if canvas != current {
                 write(&self.scenes).set_canvas(canvas);
             }
-            egui::ComboBox::from_label("Images par seconde")
+            egui::ComboBox::from_label(t("Frames per second", "Images par seconde"))
                 .selected_text(self.config.fps.to_string())
                 .show_ui(ui, |ui| {
                     for f in FPS_CHOICES {
@@ -898,7 +935,7 @@ impl DirectCastApp {
                             .changed();
                     }
                 });
-            egui::ComboBox::from_label("Encodeur")
+            egui::ComboBox::from_label(t("Encoder", "Encodeur"))
                 .selected_text(self.config.encoder.label())
                 .show_ui(ui, |ui| {
                     for e in [Encoder::Nvenc, Encoder::X264] {
@@ -910,7 +947,7 @@ impl DirectCastApp {
             save |= ui
                 .add(
                     egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=8000)
-                        .text("Débit vidéo (kb/s)"),
+                        .text(t("Video bitrate (kb/s)", "Débit vidéo (kb/s)")),
                 )
                 .drag_stopped();
         });
@@ -922,7 +959,7 @@ impl DirectCastApp {
         let wide = egui::vec2(ui.available_width(), 36.0);
         if live {
             if ui
-                .add(egui::Button::new("Arrêter le stream").min_size(wide))
+                .add(egui::Button::new(t("Stop the stream", "Arrêter le stream")).min_size(wide))
                 .clicked()
             {
                 self.stop_stream();
@@ -930,30 +967,43 @@ impl DirectCastApp {
         } else if self.stream_starting {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Récupération de la clé de stream…");
+                ui.label(t(
+                    "Getting the stream key…",
+                    "Récupération de la clé de stream…",
+                ));
             });
         } else {
-            let btn = egui::Button::new("Démarrer le stream").min_size(wide);
+            let btn = egui::Button::new(t("Start the stream", "Démarrer le stream")).min_size(wide);
             if ui.add_enabled(logged, btn).clicked() {
                 self.start_stream();
             }
             if !logged {
-                ui.small("Connecte-toi à Twitch pour diffuser.");
+                ui.small(t(
+                    "Log in to Twitch to stream.",
+                    "Connecte-toi à Twitch pour diffuser.",
+                ));
             }
         }
 
         if let Some(s) = &self.stream {
             let secs = s.started.elapsed().as_secs();
             let frames = s.stats.frames.load(Ordering::Relaxed);
-            ui.colored_label(LIVE, "● EN DIRECT");
+            ui.colored_label(LIVE, t("● LIVE", "● EN DIRECT"));
             ui.label(format!(
-                "Durée : {:02}:{:02}:{:02}",
+                "{} {:02}:{:02}:{:02}",
+                t("Duration:", "Durée :"),
                 secs / 3600,
                 secs / 60 % 60,
                 secs % 60
             ));
-            ui.label(format!("Images envoyées : {frames}"));
-            ui.small("Changer de scène est immédiat ; l'audio reste celui du démarrage.");
+            ui.label(format!(
+                "{} {frames}",
+                t("Frames sent:", "Images envoyées :")
+            ));
+            ui.small(t(
+                "Switching scenes is instant; the audio stays the one from the start.",
+                "Changer de scène est immédiat ; l'audio reste celui du démarrage.",
+            ));
         }
         if let Some(n) = &self.stream_notice {
             ui.small(n);
@@ -963,26 +1013,35 @@ impl DirectCastApp {
         }
         if let Auth::LoggedIn { account, .. } = &self.auth {
             ui.add_space(8.0);
-            if ui.button("Voir ma chaîne sur Twitch").clicked() {
+            if ui
+                .button(t("See my channel on Twitch", "Voir ma chaîne sur Twitch"))
+                .clicked()
+            {
                 let _ = open::that(format!("https://www.twitch.tv/{}", account.login));
             }
         }
         ui.add_space(8.0);
-        ui.checkbox(&mut self.show_log, "Journal ffmpeg");
+        ui.checkbox(&mut self.show_log, t("ffmpeg log", "Journal ffmpeg"));
     }
 
     fn login_window(&mut self, ctx: &egui::Context) {
         let mut start = false;
         let mut cancel = false;
-        egui::Window::new("Connexion à Twitch")
+        egui::Window::new(t("Twitch login", "Connexion à Twitch"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_width(380.0);
                 if let Auth::WaitingForUser(code) = &self.auth {
-                    ui.label("Une page Twitch s'est ouverte dans ton navigateur.");
-                    ui.label("Vérifie que le code affiché est bien :");
+                    ui.label(t(
+                        "A Twitch page opened in your browser.",
+                        "Une page Twitch s'est ouverte dans ton navigateur.",
+                    ));
+                    ui.label(t(
+                        "Check that the code shown is:",
+                        "Vérifie que le code affiché est bien :",
+                    ));
                     ui.add_space(6.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
@@ -995,23 +1054,32 @@ impl DirectCastApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("En attente de ta validation…");
+                        ui.label(t(
+                            "Waiting for your approval…",
+                            "En attente de ta validation…",
+                        ));
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Rouvrir la page").clicked() {
+                        if ui.button(t("Reopen the page", "Rouvrir la page")).clicked() {
                             let _ = open::that(&code.verification_uri);
                         }
-                        cancel = ui.button("Annuler").clicked();
+                        cancel = ui.button(t("Cancel", "Annuler")).clicked();
                     });
                 } else {
-                    ui.label("Connecte ton compte Twitch pour pouvoir diffuser.");
+                    ui.label(t(
+                        "Connect your Twitch account to stream.",
+                        "Connecte ton compte Twitch pour pouvoir diffuser.",
+                    ));
                     ui.add_space(6.0);
                     let input = &mut self.client_id_input;
                     let mut client_id_field = |ui: &mut egui::Ui| {
-                        ui.label("Client ID de ton application Twitch :");
+                        ui.label(t(
+                            "Client ID of your Twitch application:",
+                            "Client ID de ton application Twitch :",
+                        ));
                         ui.text_edit_singleline(input);
                         ui.hyperlink_to(
-                            "Console développeur Twitch",
+                            t("Twitch developer console", "Console développeur Twitch"),
                             "https://dev.twitch.tv/console/apps",
                         );
                     };
@@ -1019,14 +1087,20 @@ impl DirectCastApp {
                         client_id_field(ui);
                     } else {
                         ui.collapsing(
-                            "Avancé : utiliser une autre application Twitch",
+                            t(
+                                "Advanced: use another Twitch application",
+                                "Avancé : utiliser une autre application Twitch",
+                            ),
                             client_id_field,
                         );
                     }
                     ui.add_space(6.0);
                     let ok = !self.client_id_input.trim().is_empty();
                     start = ui
-                        .add_enabled(ok, egui::Button::new("Se connecter avec Twitch"))
+                        .add_enabled(
+                            ok,
+                            egui::Button::new(t("Log in with Twitch", "Se connecter avec Twitch")),
+                        )
                         .clicked();
                     if let Some(e) = &self.auth_error {
                         ui.colored_label(WARN, e);
@@ -1051,7 +1125,7 @@ impl DirectCastApp {
                     }
                 }
                 None => {
-                    ui.weak("Aucun flux en cours.");
+                    ui.weak(t("No stream running.", "Aucun flux en cours."));
                 }
             });
     }

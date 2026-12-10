@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+# Installer and updates (src/update.rs), pinned to the CI's vpk.
+velopack = "=1.3.39-g8d2844f"
+# The system's language (src/lang.rs).
+sys-locale = "0.3"
 ab_glyph = "0.2.32"
 anyhow = "1.0.105"
 directories = "6.0.0"

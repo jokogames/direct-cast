@@ -1,9 +1,18 @@
 name: CI
 
-# Runs only on a version tag (v*):
-# - Build: checks the code and builds the Windows executable (direct-cast.exe).
-# - Deploy: makes the GitHub release of the tag with the executable, marked latest, then puts the
-#   download page online at https://<DEPLOY_HOST>/direct-cast/ through deploy/deploy.sh.
+# The same jobs as every Joko Games project, Windows only (the app is built on Windows' own
+# interfaces), so each run reads alike:
+#   Check -> Build Windows -> Release -> Deploy
+#
+# - Check: the tag matches Cargo.toml, format, clippy, tests.
+# - Build Windows: the plain executable and the Velopack installer that updates the app, named
+#   <app>-windows-x64[-setup].exe (see jokogames-com/app/shared/joko.js), plus Velopack's feed.
+# - Release (tags only): the GitHub release of the tag, marked latest. A re-run replaces its files.
+# - Deploy (tags only): the presentation page at https://<DEPLOY_HOST>/direct-cast/, whose downloads
+#   are read from the release.
+#
+# A version tag (v*) runs everything. "Run workflow" (workflow_dispatch) builds everything and
+# publishes nothing: a dry run. A push without a tag runs nothing.
 #
 # Secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY (the machine is prepared once by deploy/setup.sh).
 # Variable, optional: TWITCH_CLIENT_ID, compiled into the executable so users need not paste it.
@@ -11,14 +20,72 @@ name: CI
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  APP: direct-cast
+  SERVER: ""
+  GAME_ARGS: ""
+  PACK_ID: DirectCast
+  PACK_TITLE: Direct Cast
+  # Pinned to the velopack crate of Cargo.toml.
+  VPK_VERSION: 1.3.39-g8d2844f
+  DIRECT_CAST_TWITCH_CLIENT_ID: ${{ vars.TWITCH_CLIENT_ID }}
 
 jobs:
-  build:
-    name: Build
+  check:
+    name: Check
+    # Windows only: the app uses Windows' own interfaces, so it is checked there.
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* && "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          fi
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: check-${{ hashFiles('Cargo.lock') }}
+          restore-keys: check-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  build-windows:
+    name: Build Windows
+    needs: check
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -31,67 +98,100 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: build-windows-${{ hashFiles('**/Cargo.lock') }}
+          key: build-windows-${{ hashFiles('Cargo.lock') }}
           restore-keys: build-windows-
 
-      - name: Check the tag matches Cargo.toml
-        shell: bash
+      - name: Build the game
+        run: cargo build --locked --release $GAME_ARGS
+
+      - name: Set up .NET (for Velopack)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Pack the installer
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
-            exit 1
-          fi
+          dotnet tool install --global vpk --version "$VPK_VERSION"
+          mkdir -p pack dist
+          cp "target/release/$APP.exe" pack/
+          "$USERPROFILE/.dotnet/tools/vpk" pack --packId "$PACK_ID" --packVersion "$VERSION" \
+            --packTitle "$PACK_TITLE" --packAuthors "Joko Games" --channel win-x64 \
+            --packDir pack --mainExe "$APP.exe" --outputDir velopack
+          ls -l velopack
 
-      - name: Format
-        run: cargo fmt --check
+      - name: Name the files
+        run: bash deploy/collect.sh windows x64 velopack dist
 
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test --locked
-
-      - name: Release build
-        env:
-          DIRECT_CAST_TWITCH_CLIENT_ID: ${{ vars.TWITCH_CLIENT_ID }}
-        run: cargo build --locked --release
-
-      - name: Upload the executable
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: direct-cast
-          path: target/release/direct-cast.exe
+          name: windows
+          path: dist/*
           if-no-files-found: error
 
-  deploy:
-    name: Deploy
-    needs: build
+  release:
+    name: Release
+    needs: [check, build-windows]
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.check.result == 'success' &&
+      needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: windows
+
+      - name: Gather the files
+        run: |
+          mkdir -p files
+          for dir in artifacts/*/; do
+            for file in "$dir"*; do
+              name=$(basename "$file")
+              [ ! -e "files/$name" ] || { echo "::error::$name comes from two builds"; exit 1; }
+              cp "$file" "files/$name"
+            done
+          done
+          ls -l files
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A re-run finds the release already there: its files are replaced.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" files/* \
+              --repo "$GITHUB_REPOSITORY" --title "$PACK_TITLE $GITHUB_REF_NAME" --generate-notes --latest
+          fi
+
+  deploy:
+    name: Deploy
+    needs: release
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success'
+    runs-on: ubuntu-latest
     concurrency:
       group: deploy
       cancel-in-progress: false
     env:
-      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST || vars.DEPLOY_HOST }}
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Download the executable
-        uses: actions/download-artifact@v4
-        with:
-          name: direct-cast
-          path: dist
-
       - name: Set up the SSH key
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
-          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
-            echo "::error::DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY secrets are all required."
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::DEPLOY_HOST and DEPLOY_SSH_KEY are required."
             exit 1
           fi
           install -d -m 700 ~/.ssh
@@ -99,19 +199,8 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -T 15 "$DEPLOY_HOST" >> ~/.ssh/known_hosts
 
-      # Before the page, so its download link (releases/latest) already serves this version.
-      - name: Publish the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Publish the page
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/direct-cast.exe \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --latest
-
-      - name: Publish the download page
-        run: |
-          bash deploy/deploy.sh \
-            --host "$DEPLOY_HOST" \
-            --user "$DEPLOY_USER" \
-            --key ~/.ssh/deploy_key \
-            --exe dist/direct-cast.exe \
+          bash deploy/deploy.sh --host "$DEPLOY_HOST" --user "$DEPLOY_USER" --key ~/.ssh/deploy_key \
             --version "${GITHUB_REF_NAME#v}"
+          echo "Direct Cast ${GITHUB_REF_NAME#v} is live at https://$DEPLOY_HOST/direct-cast/" >> "$GITHUB_STEP_SUMMARY"

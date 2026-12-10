@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Direct Cast</title>
-<meta name="description" content="Logiciel de streaming pour Windows : compose une scène et la diffuse sur Twitch.">
+<meta name="description" content="Direct Cast: streaming software for Windows, compose your scene and stream it to Twitch. / Logiciel de streaming pour Windows.">
+<script src="/shared/joko.js"></script>
 <style>
   :root {
     --bg: #0e0d14;
@@ -80,39 +81,55 @@
   .joko { display: inline-flex; flex-direction: column; align-items: center; line-height: 1; color: var(--text); text-decoration: none; }
   .joko-name { font-size: 1.6rem; font-weight: 800; letter-spacing: .08em; }
   .joko-sub { font-size: .75rem; letter-spacing: .3em; color: var(--muted); margin-top: .2rem; }
+  .lang-switch { position: absolute; top: 1rem; right: 1rem; }
 </style>
 </head>
 <body>
+<button type="button" class="lang-switch" data-joko-lang>EN</button>
 <main>
   <div class="brand">
     <div class="logo" aria-hidden="true"></div>
     <h1>Direct Cast</h1>
   </div>
-  <p class="tagline">Logiciel de streaming pour Windows : compose ta scène et diffuse-la sur Twitch.</p>
+  <p class="tagline">
+    <span lang="en">Streaming software for Windows: compose your scene and stream it to Twitch.</span>
+    <span lang="fr">Logiciel de streaming pour Windows : compose ta scène et diffuse-la sur Twitch.</span>
+  </p>
 
   <section class="card download">
-    <a class="btn" href="https://github.com/jokogames/direct-cast/releases/latest/download/direct-cast.exe">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 21h16"/></svg>
-      Télécharger pour Windows
-    </a>
+    <div data-joko-downloads data-repo="direct-cast" data-app="direct-cast">
+      <a class="btn" href="https://github.com/jokogames/direct-cast/releases/latest">GitHub</a>
+    </div>
     <div class="meta">
-      Version <strong>__VERSION__</strong> · __SIZE__ · publiée le __DATE__<br>
-      Windows 10 ou 11, 64 bits
+      Version <strong data-joko-version>__VERSION__</strong> · <span data-joko-date>__DATE__</span><br>
+      <span lang="en">Windows 10 or 11, 64-bit. The installer keeps it up to date.</span>
+      <span lang="fr">Windows 10 ou 11, 64 bits. L'installeur le garde à jour.</span>
     </div>
   </section>
 
   <section class="card">
-    <h2>Pour commencer</h2>
-    <ol>
+    <h2><span lang="en">Getting started</span><span lang="fr">Pour commencer</span></h2>
+    <ol lang="en">
+      <li>Install ffmpeg, which encodes and sends the stream: <code>winget install Gyan.FFmpeg</code></li>
+      <li>Start Direct Cast and connect your Twitch account.</li>
+      <li>Click “Start the stream”, then open your channel to see yourself live.</li>
+    </ol>
+    <ol lang="fr">
       <li>Installe ffmpeg, qui encode et envoie le flux : <code>winget install Gyan.FFmpeg</code></li>
-      <li>Lance <code>direct-cast.exe</code> et connecte ton compte Twitch.</li>
+      <li>Lance Direct Cast et connecte ton compte Twitch.</li>
       <li>Clique sur « Démarrer le stream », puis ouvre ta chaîne pour te voir en direct.</li>
     </ol>
   </section>
 
   <section class="card">
-    <h2>Dans cette version</h2>
-    <ul>
+    <h2><span lang="en">In this version</span><span lang="fr">Dans cette version</span></h2>
+    <ul lang="en">
+      <li>Twitch login, no stream key to copy.</li>
+      <li>Several scenes, kept from one session to the next, and a preview where sources move with the mouse.</li>
+      <li>Text, image, screen, window, webcam sources and mixed audio inputs.</li>
+      <li>Streams from 480p to 1080p, at 30 or 60 frames per second, NVIDIA NVENC or x264 encoding.</li>
+    </ul>
+    <ul lang="fr">
       <li>Connexion à Twitch, sans clé de stream à copier.</li>
       <li>Plusieurs scènes, gardées d'une session à l'autre, et un aperçu où l'on déplace les sources à la souris.</li>
       <li>Sources texte, image, écran, fenêtre, webcam et entrées audio mixées.</li>
@@ -120,18 +137,12 @@
     </ul>
   </section>
 
-  <section class="card">
-    <h2>Vérifier le fichier</h2>
-    <p class="meta">SHA-256 de <code>direct-cast.exe</code> :</p>
-    <p class="hash"><code>__SHA256__</code></p>
-  </section>
-
   <footer>
     <a class="joko" href="https://jokogames.com/" aria-label="Joko Games">
       <span class="joko-name">JOKO</span>
       <span class="joko-sub">games</span>
     </a>
-    <a href="https://github.com/jokogames/direct-cast">Code source sur GitHub</a>
+    <a href="https://github.com/jokogames/direct-cast"><span lang="en">Source code on GitHub</span><span lang="fr">Code source sur GitHub</span></a>
   </footer>
 </main>
 </body>

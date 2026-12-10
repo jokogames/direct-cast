@@ -73,10 +73,10 @@ pub enum CaptureDevice {
 impl CaptureDevice {
     pub fn label(&self) -> &'static str {
         match self {
-            CaptureDevice::Screen { .. } => "Écran",
-            CaptureDevice::Window { .. } => "Fenêtre",
+            CaptureDevice::Screen { .. } => crate::lang::t("Screen", "Écran"),
+            CaptureDevice::Window { .. } => crate::lang::t("Window", "Fenêtre"),
             CaptureDevice::Webcam { .. } => "Webcam",
-            CaptureDevice::TestPattern => "Mire de test",
+            CaptureDevice::TestPattern => crate::lang::t("Test pattern", "Mire de test"),
         }
     }
 

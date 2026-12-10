@@ -2,13 +2,17 @@
 
 mod app;
 mod config;
+mod lang;
 mod media;
 mod scene;
 mod stream;
 mod sync;
 mod twitch;
+mod update;
 
 fn main() -> eframe::Result {
+    update::on_launch();
+    update::look_in_background();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Direct Cast")
