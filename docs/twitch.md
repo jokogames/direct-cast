@@ -8,7 +8,7 @@ Sur https://dev.twitch.tv/console/apps (la double authentification du compte est
 - **Category** : Broadcaster Suite ;
 - **Client Type** : **Public**, indispensable pour le device flow sans secret.
 
-Seul le Client ID est nécessaire. Il se saisit au premier lancement, ou via la variable d'environnement `DIRECT_CAST_TWITCH_CLIENT_ID` (à l'exécution ou à la compilation).
+Seul le Client ID est nécessaire. Celui de l'application Joko Games (`nioc7337sgm3azlx5xsvmmiz818ani`, client Public, catégorie Broadcaster Suite) est intégré par défaut : aucune saisie au lancement. On peut le remplacer dans « Avancé : utiliser une autre application Twitch », ou via la variable d'environnement `DIRECT_CAST_TWITCH_CLIENT_ID` (à l'exécution ou à la compilation).
 
 ## Connexion
 

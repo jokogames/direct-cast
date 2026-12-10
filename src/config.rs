@@ -9,6 +9,17 @@ use crate::scene::SceneCollection;
 
 const CLIENT_ID_ENV: &str = "DIRECT_CAST_TWITCH_CLIENT_ID";
 
+/// Client ID of the Joko Games "Direct Cast" Twitch application (public client, no secret).
+const JOKOGAMES_CLIENT_ID: &str = "nioc7337sgm3azlx5xsvmmiz818ani";
+
+/// Built-in Client ID: the one given at compile time, else the Joko Games one.
+fn builtin_client_id() -> &'static str {
+    match option_env!("DIRECT_CAST_TWITCH_CLIENT_ID") {
+        Some(id) if !id.trim().is_empty() => id.trim(),
+        _ => JOKOGAMES_CLIENT_ID,
+    }
+}
+
 /// The frame rates offered.
 pub const FPS_CHOICES: [u32; 2] = [30, 60];
 
@@ -43,9 +54,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            twitch_client_id: option_env!("DIRECT_CAST_TWITCH_CLIENT_ID")
-                .unwrap_or_default()
-                .to_owned(),
+            twitch_client_id: builtin_client_id().to_owned(),
             encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
             fps: 30,
@@ -77,6 +86,9 @@ impl Config {
         }
         if let Some(id) = env_client_id.map(str::trim).filter(|id| !id.is_empty()) {
             cfg.twitch_client_id = id.to_owned();
+        }
+        if cfg.twitch_client_id.trim().is_empty() {
+            cfg.twitch_client_id = builtin_client_id().to_owned();
         }
         cfg
     }
@@ -159,6 +171,14 @@ mod tests {
     #[test]
     fn invalid_file_falls_back_to_defaults() {
         assert_eq!(Config::parse(Some("not = [toml"), None), Config::default());
+    }
+
+    #[test]
+    fn blank_saved_client_id_falls_back_to_builtin() {
+        let cfg = Config::parse(Some("twitch_client_id = \"\""), None);
+        assert_eq!(cfg.twitch_client_id, builtin_client_id());
+        assert!(!cfg.twitch_client_id.is_empty());
+        assert_eq!(Config::parse(None, None).twitch_client_id, builtin_client_id());
     }
 
     #[test]
