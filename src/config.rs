@@ -178,7 +178,10 @@ mod tests {
         let cfg = Config::parse(Some("twitch_client_id = \"\""), None);
         assert_eq!(cfg.twitch_client_id, builtin_client_id());
         assert!(!cfg.twitch_client_id.is_empty());
-        assert_eq!(Config::parse(None, None).twitch_client_id, builtin_client_id());
+        assert_eq!(
+            Config::parse(None, None).twitch_client_id,
+            builtin_client_id()
+        );
     }
 
     #[test]
