@@ -3,147 +3,83 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Direct Cast</title>
+<title>Direct Cast · Joko Games</title>
 <meta name="description" content="Direct Cast: streaming software for Windows, compose your scene and stream it to Twitch. / Logiciel de streaming pour Windows.">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<!-- The site's header, footer and look, shared by every project page (jokogames-com). -->
+<link rel="stylesheet" href="/shared/joko.css">
 <script src="/shared/joko.js"></script>
-<style>
-  :root {
-    --bg: #0e0d14;
-    --panel: #17151f;
-    --line: #2a2735;
-    --text: #ecebf3;
-    --muted: #9b98ab;
-    --accent: #9b6bff;
-    --accent-2: #ff5f7e;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    min-height: 100vh;
-    font: 16px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif;
-    color: var(--text);
-    background:
-      radial-gradient(60rem 30rem at 15% -10%, rgba(155, 107, 255, .18), transparent 70%),
-      radial-gradient(50rem 30rem at 110% 10%, rgba(255, 95, 126, .12), transparent 70%),
-      var(--bg);
-    display: flex;
-    justify-content: center;
-    padding: 4rem 1.25rem;
-  }
-  main { width: 100%; max-width: 44rem; }
-  .brand { display: flex; align-items: center; gap: .9rem; }
-  .logo {
-    width: 3rem; height: 3rem; border-radius: .9rem;
-    background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    display: grid; place-items: center;
-    box-shadow: 0 .5rem 2rem rgba(155, 107, 255, .35);
-  }
-  .logo::after {
-    content: ""; width: 0; height: 0; margin-left: .25rem;
-    border-left: 1rem solid #fff;
-    border-top: .65rem solid transparent;
-    border-bottom: .65rem solid transparent;
-  }
-  h1 { margin: 0; font-size: 2.2rem; letter-spacing: -.02em; }
-  .tagline { color: var(--muted); margin: 1rem 0 2.25rem; font-size: 1.1rem; }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 1rem;
-    padding: 1.5rem;
-    margin-bottom: 1.25rem;
-  }
-  .download { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; }
-  .btn {
-    display: inline-flex; align-items: center; gap: .6rem;
-    padding: .85rem 1.4rem; border-radius: .7rem;
-    background: linear-gradient(135deg, var(--accent), #7b4dff);
-    color: #fff; font-weight: 600; text-decoration: none;
-    box-shadow: 0 .4rem 1.5rem rgba(155, 107, 255, .35);
-    transition: transform .15s ease, box-shadow .15s ease;
-  }
-  .btn:hover { transform: translateY(-1px); box-shadow: 0 .6rem 2rem rgba(155, 107, 255, .5); }
-  .meta { color: var(--muted); font-size: .9rem; }
-  .meta strong { color: var(--text); font-weight: 600; }
-  h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
-  ol, ul { margin: 0; padding-left: 1.25rem; }
-  li { margin: .35rem 0; }
-  code {
-    font-family: "Cascadia Code", Consolas, monospace; font-size: .9em;
-    background: #221f2d; border: 1px solid var(--line); border-radius: .35rem; padding: .1rem .4rem;
-  }
-  .hash { word-break: break-all; font-size: .8rem; }
-  a { color: var(--accent); }
-  footer {
-    color: var(--muted); font-size: .85rem; margin-top: 2.5rem;
-    display: flex; flex-direction: column; align-items: center; gap: .9rem;
-  }
-  .joko { display: inline-flex; flex-direction: column; align-items: center; line-height: 1; color: var(--text); text-decoration: none; }
-  .joko-name { font-size: 1.6rem; font-weight: 800; letter-spacing: .08em; }
-  .joko-sub { font-size: .75rem; letter-spacing: .3em; color: var(--muted); margin-top: .2rem; }
-  .lang-switch { position: absolute; top: 1rem; right: 1rem; }
-</style>
 </head>
-<body>
-<button type="button" class="lang-switch" data-joko-lang>EN</button>
+<body class="joko-page tools">
+<header class="site-header" data-joko-header></header>
 <main>
-  <div class="brand">
-    <div class="logo" aria-hidden="true"></div>
+  <section class="intro">
+    <p class="crumb"><a href="/#tools"><span lang="en">Tools</span><span lang="fr">Outils</span></a></p>
     <h1>Direct Cast</h1>
-  </div>
-  <p class="tagline">
-    <span lang="en">Streaming software for Windows: compose your scene and stream it to Twitch.</span>
-    <span lang="fr">Logiciel de streaming pour Windows : compose ta scène et diffuse-la sur Twitch.</span>
-  </p>
-
-  <section class="card download">
-    <div data-joko-downloads data-repo="direct-cast" data-app="direct-cast">
-      <a class="btn" href="https://github.com/jokogames/direct-cast/releases/latest">GitHub</a>
-    </div>
-    <div class="meta">
-      Version <strong data-joko-version>__VERSION__</strong> · <span data-joko-date>__DATE__</span><br>
+    <p class="tagline">
+      <span lang="en">Streaming software for Windows: compose your scene and stream it to Twitch.</span>
+      <span lang="fr">Logiciel de streaming pour Windows : compose ta scène et diffuse-la sur Twitch.</span>
+    </p>
+    <p class="cta">
+      <a class="button" href="#download"><span lang="en">Download</span><span lang="fr">Télécharger</span></a>
+    </p>
+    <p class="note">
       <span lang="en">Windows 10 or 11, 64-bit. The installer keeps it up to date.</span>
       <span lang="fr">Windows 10 ou 11, 64 bits. L'installeur le garde à jour.</span>
+    </p>
+    <div class="tags"><span>Rust</span><span>Windows</span><span class="ver" data-joko-version>__VERSION__</span></div>
+  </section>
+
+  <section class="section" id="download">
+    <header class="section-head">
+      <h2><span lang="en">Download</span><span lang="fr">Télécharger</span></h2>
+      <p>Version <strong data-joko-version>__VERSION__</strong> · <span data-joko-date>__DATE__</span></p>
+    </header>
+    <div class="card">
+      <div data-joko-downloads data-repo="direct-cast" data-app="direct-cast">
+        <a class="button ghost" href="https://github.com/jokogames/direct-cast/releases/latest">GitHub</a>
+      </div>
     </div>
   </section>
 
-  <section class="card">
-    <h2><span lang="en">Getting started</span><span lang="fr">Pour commencer</span></h2>
-    <ol lang="en">
-      <li>Install ffmpeg, which encodes and sends the stream: <code>winget install Gyan.FFmpeg</code></li>
-      <li>Start Direct Cast and connect your Twitch account.</li>
-      <li>Click “Start the stream”, then open your channel to see yourself live.</li>
-    </ol>
-    <ol lang="fr">
-      <li>Installe ffmpeg, qui encode et envoie le flux : <code>winget install Gyan.FFmpeg</code></li>
-      <li>Lance Direct Cast et connecte ton compte Twitch.</li>
-      <li>Clique sur « Démarrer le stream », puis ouvre ta chaîne pour te voir en direct.</li>
-    </ol>
+  <section class="section" id="start">
+    <header class="section-head">
+      <h2><span lang="en">Getting started</span><span lang="fr">Pour commencer</span></h2>
+    </header>
+    <div class="grid">
+      <div class="card">
+        <h3><span lang="en">Three steps</span><span lang="fr">En trois étapes</span></h3>
+        <ol lang="en">
+          <li>Install ffmpeg, which encodes and sends the stream: <code>winget install Gyan.FFmpeg</code></li>
+          <li>Start Direct Cast and connect your Twitch account.</li>
+          <li>Click “Start the stream”, then open your channel to see yourself live.</li>
+        </ol>
+        <ol lang="fr">
+          <li>Installe ffmpeg, qui encode et envoie le flux : <code>winget install Gyan.FFmpeg</code></li>
+          <li>Lance Direct Cast et connecte ton compte Twitch.</li>
+          <li>Clique sur « Démarrer le stream », puis ouvre ta chaîne pour te voir en direct.</li>
+        </ol>
+      </div>
+      <div class="card">
+        <h3><span lang="en">In this version</span><span lang="fr">Dans cette version</span></h3>
+        <ul lang="en">
+          <li>Twitch login, no stream key to copy.</li>
+          <li>Several scenes, kept from one session to the next, and a preview where sources move with the mouse.</li>
+          <li>Text, image, screen, window, webcam sources and mixed audio inputs.</li>
+          <li>Streams from 480p to 1080p, at 30 or 60 frames per second, NVIDIA NVENC or x264 encoding.</li>
+        </ul>
+        <ul lang="fr">
+          <li>Connexion à Twitch, sans clé de stream à copier.</li>
+          <li>Plusieurs scènes, gardées d'une session à l'autre, et un aperçu où l'on déplace les sources à la souris.</li>
+          <li>Sources texte, image, écran, fenêtre, webcam et entrées audio mixées.</li>
+          <li>Diffusion de 480p à 1080p, à 30 ou 60 images/s, encodage NVIDIA NVENC ou x264.</li>
+        </ul>
+      </div>
+    </div>
   </section>
 
-  <section class="card">
-    <h2><span lang="en">In this version</span><span lang="fr">Dans cette version</span></h2>
-    <ul lang="en">
-      <li>Twitch login, no stream key to copy.</li>
-      <li>Several scenes, kept from one session to the next, and a preview where sources move with the mouse.</li>
-      <li>Text, image, screen, window, webcam sources and mixed audio inputs.</li>
-      <li>Streams from 480p to 1080p, at 30 or 60 frames per second, NVIDIA NVENC or x264 encoding.</li>
-    </ul>
-    <ul lang="fr">
-      <li>Connexion à Twitch, sans clé de stream à copier.</li>
-      <li>Plusieurs scènes, gardées d'une session à l'autre, et un aperçu où l'on déplace les sources à la souris.</li>
-      <li>Sources texte, image, écran, fenêtre, webcam et entrées audio mixées.</li>
-      <li>Diffusion de 480p à 1080p, à 30 ou 60 images/s, encodage NVIDIA NVENC ou x264.</li>
-    </ul>
-  </section>
-
-  <footer>
-    <a class="joko" href="https://jokogames.com/" aria-label="Joko Games">
-      <span class="joko-name">JOKO</span>
-      <span class="joko-sub">games</span>
-    </a>
-    <a href="https://github.com/jokogames/direct-cast"><span lang="en">Source code on GitHub</span><span lang="fr">Code source sur GitHub</span></a>
-  </footer>
+  <p class="source"><a href="https://github.com/jokogames/direct-cast"><span lang="en">Source code on GitHub</span><span lang="fr">Code source sur GitHub</span></a></p>
 </main>
+<footer class="site-footer" data-joko-footer></footer>
 </body>
 </html>
