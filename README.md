@@ -16,6 +16,6 @@ Version 0.2 :
 
 1. Créer une application sur la console développeur Twitch (voir [docs/twitch.md](docs/twitch.md)).
 2. Installer ffmpeg : `winget install Gyan.FFmpeg`.
-3. `cargo run --release`, se connecter, puis « Démarrer le stream ».
+3. `./run.ps1` (en release ; `-Debug`, `-Test` et les autres options : `./run.ps1 -Help`), se connecter, puis « Démarrer le stream ».
 
 Documentation : [docs/](docs/README.md).

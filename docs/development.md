@@ -3,11 +3,13 @@
 Prérequis : Rust stable (MSVC), Windows, ffmpeg dans le PATH (`winget install Gyan.FFmpeg`) ou `ffmpeg.exe` à côté de l'exécutable.
 
 ```powershell
-cargo run --release
-cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+./run.ps1          # l'application, en release
+./run.ps1 -Debug   # en debug
+./run.ps1 -Test    # les tests
+./run.ps1 -Check   # format et clippy, comme la CI
 ```
+
+`./run.ps1 -Help` liste les options ; `./run.sh` fait la même chose sous Linux et macOS.
 
 Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial), ou DejaVu sous Linux, où les tests passent aussi. Ceux qui lancent ffmpeg (mire, encodage d'une scène dans un fichier) ne font rien s'il n'est pas installé.
 
