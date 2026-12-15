@@ -115,7 +115,7 @@ jobs:
           mkdir -p pack dist
           cp "target/release/$APP.exe" pack/
           "$USERPROFILE/.dotnet/tools/vpk" pack --packId "$PACK_ID" --packVersion "$VERSION" \
-            --packTitle "$PACK_TITLE" --packAuthors "Joko Games" --channel win-x64 \
+            --packTitle "$PACK_TITLE" --packAuthors "Joko Games" --channel win-x64 --icon logo/icon.ico \
             --packDir pack --mainExe "$APP.exe" --outputDir velopack
           ls -l velopack
 

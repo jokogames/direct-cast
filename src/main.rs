@@ -16,6 +16,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Direct Cast")
+            .with_icon(eframe::egui::IconData {
+                rgba: include_bytes!("../logo/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
             .with_inner_size([1400.0, 820.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
