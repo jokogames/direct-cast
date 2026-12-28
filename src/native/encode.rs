@@ -8,7 +8,7 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{Error, GUID, Interface, Result};
+use windows::core::{Error, GUID, Interface, PWSTR, Result};
 
 use super::Session;
 use crate::audio::{RATE, Sample};
@@ -18,8 +18,6 @@ use crate::scene::Canvas;
 const SECOND: i64 = 10_000_000;
 /// How long a graphics card may take for one picture before it counts as stuck.
 const STUCK: Duration = Duration::from_secs(3);
-/// 160 kb/s, in bytes: the most Twitch takes.
-const AUDIO_BYTES: u32 = 20_000;
 /// What decoders must know about the sound: AAC-LC, 48 kHz, stereo.
 pub const AAC_CONFIG: [u8; 2] = [0x11, 0x90];
 
@@ -31,6 +29,8 @@ pub struct Encoded {
 
 /// An encoder of Windows: raw in, compressed out.
 struct Encoder {
+    /// As its maker calls it.
+    name: String,
     transform: IMFTransform,
     /// Graphics cards work on their own and say through events when they want or have something.
     events: Option<IMFMediaEventGenerator>,
@@ -41,19 +41,25 @@ struct Encoder {
 }
 
 impl Encoder {
-    /// The first encoder that accepts `prepare`.
+    /// The first encoder that accepts `prepare`, among those called `wanted` if it is given.
     fn find(
         category: GUID,
         output: MFT_REGISTER_TYPE_INFO,
         flags: MFT_ENUM_FLAG,
+        wanted: Option<&str>,
         prepare: impl Fn(&IMFTransform) -> Result<()>,
     ) -> Result<Self> {
         let session = Session::open()?;
         let mut last = Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
         for found in enumerate(category, output, flags)? {
+            let name = name(&found);
+            if wanted.is_some_and(|w| w != name) {
+                continue;
+            }
             match Self::start(&found, &prepare) {
                 Ok((transform, events)) => {
                     return Ok(Self {
+                        name,
                         transform,
                         events,
                         wanted: 0,
@@ -255,6 +261,40 @@ fn enumerate(
     }
 }
 
+/// What the maker of an encoder calls it.
+fn name(found: &IMFActivate) -> String {
+    let (mut text, mut len) = (PWSTR::null(), 0);
+    // SAFETY: Windows gives a string that ends with a zero, freed once after it is copied.
+    unsafe {
+        let key = &MFT_FRIENDLY_NAME_Attribute;
+        if found.GetAllocatedString(key, &mut text, &mut len).is_err() {
+            return String::new();
+        }
+        let name = text.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(text.0.cast()));
+        name
+    }
+}
+
+const H264: MFT_REGISTER_TYPE_INFO = MFT_REGISTER_TYPE_INFO {
+    guidMajorType: MFMediaType_Video,
+    guidSubtype: MFVideoFormat_H264,
+};
+
+/// The video encoders of this computer, the graphics cards' first.
+pub fn video_encoders() -> Vec<String> {
+    let all = || -> Result<Vec<String>> {
+        let _session = Session::open()?;
+        let mut names = Vec::new();
+        for flags in [MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT] {
+            let found = enumerate(MFT_CATEGORY_VIDEO_ENCODER, H264, flags)?;
+            names.extend(found.iter().map(name).filter(|n| !n.is_empty()));
+        }
+        Ok(names)
+    };
+    all().unwrap_or_default()
+}
+
 /// The bytes of a sample.
 fn contents(sample: &IMFSample) -> Result<Vec<u8>> {
     let mut data = std::ptr::null_mut();
@@ -304,20 +344,17 @@ pub struct VideoEncoder {
 }
 
 impl VideoEncoder {
-    /// The graphics card's encoder if there is a working one, the processor's otherwise. Pictures
-    /// must then have a time above zero.
-    pub fn new(canvas: Canvas, fps: u32, kbps: u32) -> Result<Self> {
-        let open = |hardware| -> Result<Self> {
+    /// The encoder called `wanted` if it works. Otherwise, or when `wanted` is empty, the graphics
+    /// card's if there is a working one, else the processor's. Pictures must then have a time
+    /// above zero.
+    pub fn new(canvas: Canvas, fps: u32, kbps: u32, wanted: &str) -> Result<Self> {
+        let open = |hardware, wanted: Option<&str>| -> Result<Self> {
             let flags = if hardware {
                 MFT_ENUM_FLAG_HARDWARE
             } else {
                 MFT_ENUM_FLAG_SYNCMFT
             };
-            let output = MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_H264,
-            };
-            let encoder = Encoder::find(MFT_CATEGORY_VIDEO_ENCODER, output, flags, |t| {
+            let encoder = Encoder::find(MFT_CATEGORY_VIDEO_ENCODER, H264, flags, wanted, |t| {
                 set_up_video(t, canvas, fps, kbps)
             })?;
             let mut video = Self {
@@ -335,7 +372,18 @@ impl VideoEncoder {
             }
             Ok(video)
         };
-        open(true).or_else(|_| open(false))
+        let mut asked = Err(Error::from(MF_E_TOPO_CODEC_NOT_FOUND));
+        if !wanted.is_empty() {
+            asked = open(true, Some(wanted)).or_else(|_| open(false, Some(wanted)));
+        }
+        asked
+            .or_else(|_| open(true, None))
+            .or_else(|_| open(false, None))
+    }
+
+    /// As its maker calls it.
+    pub fn name(&self) -> &str {
+        &self.encoder.name
     }
 
     /// Compresses an RGBA picture of the size of the canvas.
@@ -405,7 +453,7 @@ pub struct SoundEncoder {
 }
 
 impl SoundEncoder {
-    pub fn new() -> Result<Self> {
+    pub fn new(kbps: u32) -> Result<Self> {
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Audio,
             guidSubtype: MFAudioFormat_AAC,
@@ -414,7 +462,8 @@ impl SoundEncoder {
             MFT_CATEGORY_AUDIO_ENCODER,
             output,
             MFT_ENUM_FLAG_SYNCMFT,
-            set_up_sound,
+            None,
+            |t| set_up_sound(t, kbps),
         )?;
         Ok(Self { encoder, given: 0 })
     }
@@ -441,7 +490,7 @@ impl SoundEncoder {
     }
 }
 
-fn set_up_sound(t: &IMFTransform) -> Result<()> {
+fn set_up_sound(t: &IMFTransform, kbps: u32) -> Result<()> {
     let kind = |format: &GUID| -> Result<IMFMediaType> {
         // SAFETY: plain calls on a new object.
         unsafe {
@@ -457,7 +506,7 @@ fn set_up_sound(t: &IMFTransform) -> Result<()> {
     // SAFETY: plain calls on live objects.
     unsafe {
         let output = kind(&MFAudioFormat_AAC)?;
-        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BYTES)?;
+        output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 125)?;
         output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
         let input = kind(&MFAudioFormat_PCM)?;
         input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;

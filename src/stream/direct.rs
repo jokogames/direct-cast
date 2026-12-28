@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use super::{StreamSettings, StreamStats};
-use crate::audio::{self, Audio};
+use crate::audio::{self, Audio, Listener, Part};
 use crate::media::Media;
 use crate::mp4::Mp4;
 use crate::native::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder};
@@ -31,7 +31,8 @@ const DISK: &str = "écriture de l'enregistrement";
 
 enum Piece {
     Video(Encoded),
-    Audio(Encoded),
+    /// And its track.
+    Audio(usize, Encoded),
 }
 
 /// What is streamed, and what tells how it goes.
@@ -60,7 +61,7 @@ pub fn run(settings: &StreamSettings, show: &Show<'_>) -> Result<()> {
             result
         };
         let sound = pieces.clone();
-        let sound = s.spawn(move || ending(listen(show, start, &sound, over)));
+        let sound = s.spawn(move || ending(listen(settings, show, start, &sound, over)));
         let sender = s.spawn(move || ending(send(out, &queue)));
         let video = ending(film(settings, show, start, &pieces, over));
         drop(pieces);
@@ -81,7 +82,7 @@ fn description(s: &StreamSettings) -> Vec<(String, Value)> {
         ("videocodecid", number(7)),
         ("videodatarate", number(s.bitrate_kbps)),
         ("audiocodecid", number(10)),
-        ("audiodatarate", number(160)),
+        ("audiodatarate", number(s.audio_kbps)),
         ("audiosamplerate", number(audio::RATE as u32)),
         ("stereo", Value::Bool(true)),
         ("encoder", Value::text("Direct Cast")),
@@ -99,16 +100,18 @@ fn film(
     over: &impl Fn() -> bool,
 ) -> Result<()> {
     let (canvas, fps) = (settings.canvas, settings.fps);
-    let mut encoder = VideoEncoder::new(canvas, fps, settings.bitrate_kbps)
+    let mut encoder = VideoEncoder::new(canvas, fps, settings.bitrate_kbps, &settings.encoder)
         .context("Windows ne sait pas compresser la vidéo")?;
     let by = match encoder.hardware {
         true => "graphics card",
         false => "processor",
     };
+    let name = encoder.name().to_owned();
     show.stats.push_log(format!(
-        "H.264: {by}, {}x{} at {fps} fps, {} kb/s",
+        "H.264: {name} ({by}), {}x{} at {fps} fps, {} kb/s",
         canvas.width, canvas.height, settings.bitrate_kbps
     ));
+    *lock(&show.stats.encoder) = name;
     let at = |n: u64| Duration::from_nanos(n * 1_000_000_000 / u64::from(fps));
     let mut picture = Arc::new(Vec::new());
     let mut rendered = None;
@@ -155,25 +158,43 @@ fn frame_at(time: Duration, fps: u32) -> u64 {
     (time.as_nanos() * u128::from(fps) / 1_000_000_000) as u64
 }
 
+/// What each track of sound holds, and its name in recordings.
+fn parts(settings: &StreamSettings) -> &'static [(Part, &'static str)] {
+    let all: &'static [_] = &[
+        (Part::All, "Mix"),
+        (Part::Voices, "Microphones"),
+        (Part::Played, "PC"),
+    ];
+    if settings.tracks { all } else { &all[..1] }
+}
+
 /// Mixes and compresses the sound, on the same clock as the pictures.
 fn listen(
+    settings: &StreamSettings,
     show: &Show<'_>,
     start: Instant,
     out: &SyncSender<Piece>,
     over: &impl Fn() -> bool,
 ) -> Result<()> {
-    let mut encoder = SoundEncoder::new().context("Windows ne sait pas compresser le son")?;
-    let (mut given, mut listener) = (0, audio::Listener::default());
+    let mut tracks = Vec::new();
+    for (part, _) in parts(settings) {
+        let encoder = SoundEncoder::new(settings.audio_kbps);
+        let encoder = encoder.context("Windows ne sait pas compresser le son")?;
+        tracks.push((Listener::to(*part), encoder));
+    }
+    let mut given = 0;
     while !over() {
         let due = (start.elapsed().as_secs_f64() * audio::RATE as f64) as usize;
         let inputs = read(show.scenes).audio_inputs();
-        let mix = show.audio.mix(&mut listener, &inputs, due - given);
-        given = due;
-        for piece in encoder.encode(&mix)? {
-            if out.send(Piece::Audio(piece)).is_err() {
-                return Ok(());
+        for (i, (listener, encoder)) in tracks.iter_mut().enumerate() {
+            let mix = show.audio.mix(listener, &inputs, due - given);
+            for piece in encoder.encode(&mix)? {
+                if out.send(Piece::Audio(i, piece)).is_err() {
+                    return Ok(());
+                }
             }
         }
+        given = due;
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
@@ -199,7 +220,8 @@ impl Output {
                 .with_context(|| format!("écriture de {}", path.display()))?;
             stats.push_log(format!("MP4: {}", path.display()));
             let size = (settings.canvas.width, settings.canvas.height);
-            let mp4 = Mp4::new(BufWriter::new(file), size, settings.fps, AAC_CONFIG);
+            let names: Vec<_> = parts(settings).iter().map(|(_, name)| *name).collect();
+            let mp4 = Mp4::new(BufWriter::new(file), size, settings.fps, AAC_CONFIG, &names);
             return Ok(Self::File {
                 mp4: Box::new(mp4),
                 path: path.clone(),
@@ -220,12 +242,12 @@ impl Output {
             (Self::Twitch { publisher, header }, Piece::Video(p)) => {
                 send_picture(publisher, p, header)
             }
-            (Self::Twitch { publisher, .. }, Piece::Audio(p)) => {
+            (Self::Twitch { publisher, .. }, Piece::Audio(_, p)) => {
                 publisher.audio(millis(p.time), h264::sound(&p.data))
             }
             (Self::File { mp4, .. }, Piece::Video(p)) => mp4.picture(p.time, &p.data).context(DISK),
-            (Self::File { mp4, .. }, Piece::Audio(p)) => {
-                mp4.sound(p.time, &p.data);
+            (Self::File { mp4, .. }, Piece::Audio(track, p)) => {
+                mp4.sound(*track, p.time, &p.data);
                 Ok(())
             }
         }
@@ -255,7 +277,7 @@ fn give_all(out: &mut Output, queue: &Receiver<Piece>) -> Result<()> {
     for piece in queue {
         match piece {
             Piece::Video(p) => video.push_back(p),
-            Piece::Audio(p) => sound.push_back(p),
+            Piece::Audio(track, p) => sound.push_back((track, p)),
         }
         while let Some(piece) = next(&mut video, &mut sound) {
             out.give(&piece)?;
@@ -264,16 +286,16 @@ fn give_all(out: &mut Output, queue: &Receiver<Piece>) -> Result<()> {
     Ok(())
 }
 
-fn next(video: &mut VecDeque<Encoded>, sound: &mut VecDeque<Encoded>) -> Option<Piece> {
+fn next(video: &mut VecDeque<Encoded>, sound: &mut VecDeque<(usize, Encoded)>) -> Option<Piece> {
     let video_first = match (video.front(), sound.front()) {
-        (Some(v), Some(s)) => v.time <= s.time,
+        (Some(v), Some((_, s))) => v.time <= s.time,
         (Some(_), None) if video.len() > AHEAD => true,
         (None, Some(_)) if sound.len() > AHEAD => false,
         _ => return None,
     };
     match video_first {
         true => video.pop_front().map(Piece::Video),
-        false => sound.pop_front().map(Piece::Audio),
+        false => sound.pop_front().map(|(track, p)| Piece::Audio(track, p)),
     }
 }
 
@@ -315,11 +337,12 @@ mod tests {
     #[test]
     fn pieces_go_out_in_the_order_of_time() {
         let (mut video, mut sound) = (pieces(&[0, 33, 66]), pieces(&[10, 20, 40]));
+        let mut sound = sound.drain(..).map(|p| (0, p)).collect();
         let mut order = Vec::new();
         while let Some(piece) = next(&mut video, &mut sound) {
             order.push(match piece {
                 Piece::Video(p) => ("v", p.time.as_millis()),
-                Piece::Audio(p) => ("a", p.time.as_millis()),
+                Piece::Audio(_, p) => ("a", p.time.as_millis()),
             });
         }
         assert_eq!(
@@ -354,7 +377,7 @@ mod tests {
         let source = Source::new("Mire", SourceKind::Capture { device }, canvas);
         let media = Media::default();
         let renderer = Renderer::new().unwrap();
-        let mut encoder = VideoEncoder::new(canvas, 60, 3000).unwrap();
+        let mut encoder = VideoEncoder::new(canvas, 60, 3000, "").unwrap();
         let mut picture = Vec::new();
         let time = |what: &str, n: u32, step: &mut dyn FnMut()| {
             let start = Instant::now();
@@ -381,6 +404,21 @@ mod tests {
                 .encode(&picture, Duration::from_millis(n * 17))
                 .unwrap();
         });
+    }
+
+    /// The bitrates offered are those Windows takes.
+    #[test]
+    #[ignore]
+    fn every_sound_bitrate_works() {
+        for kbps in crate::config::AUDIO_CHOICES {
+            let mut encoder = SoundEncoder::new(kbps).unwrap();
+            assert!(
+                !encoder
+                    .encode(&vec![[0.1; 2]; audio::RATE])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     /// Streams the test pattern for 6 s to DIRECT_CAST_RTMP, an RTMP address on this computer.
@@ -421,7 +459,11 @@ mod tests {
             canvas,
             fps: 60,
             url,
+            // Every track in recordings.
+            tracks: file.is_some(),
             file,
+            audio_kbps: 160,
+            encoder: std::env::var("DIRECT_CAST_ENCODER").unwrap_or_default(),
         };
         let scenes = Arc::new(RwLock::new(scenes));
         let mut stream =

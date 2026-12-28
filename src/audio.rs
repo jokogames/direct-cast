@@ -4,18 +4,70 @@
 //! sound away (`mix`) asks for as many as its clock says; an input that has none counts as
 //! silent, so the mix never waits.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::Mutex;
+mod filters;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::sync::lock;
+pub use filters::{Chain, DELAY_MAX, Filters, decibels, gain};
 
 pub const RATE: usize = 48_000;
 
 /// The device name standing for what the computer plays.
 pub const DESKTOP: &str = "@desktop";
+/// Before the name of a device that plays: only what it plays.
+pub const OUTPUT: &str = "@output:";
+/// Before the name of a program: only what it plays.
+pub const APP: &str = "@app:";
+
+/// Whether this is something the computer plays rather than a microphone.
+pub fn is_played(name: &str) -> bool {
+    name == DESKTOP || name.starts_with(OUTPUT) || name.starts_with(APP)
+}
+
+/// Settings of the sound that hold for every scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Desk {
+    /// By input.
+    pub inputs: BTreeMap<String, Filters>,
+    /// The volume of everything together.
+    pub master: f32,
+    /// How much what the computer plays goes down when someone speaks, in dB.
+    pub duck_db: f32,
+    /// Where monitored inputs are heard; empty for the usual device.
+    pub monitor: String,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        Self {
+            inputs: BTreeMap::new(),
+            master: 1.0,
+            duck_db: 0.0,
+            monitor: String::new(),
+        }
+    }
+}
+
+/// Louder than this, in dB, someone speaks.
+const VOICE_DB: f32 = -35.0;
+
+/// What a listener wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// What goes to viewers.
+    All,
+    /// Microphones alone.
+    Voices,
+    /// What the computer plays, alone.
+    Played,
+}
 
 /// What an input keeps at most: more only adds delay.
 const KEPT: usize = RATE / 5;
@@ -31,6 +83,8 @@ pub struct Sink(Arc<Shared>);
 #[derive(Default)]
 struct Shared {
     queue: Mutex<Queue>,
+    filters: Mutex<Filters>,
+    chain: Mutex<Chain>,
     level: Mutex<Option<(f32, Instant)>>,
     error: Mutex<Option<String>>,
     stop: AtomicBool,
@@ -67,6 +121,9 @@ impl Sink {
     }
 
     pub fn push(&self, samples: impl Iterator<Item = Sample>) {
+        let mut samples: Vec<Sample> = samples.collect();
+        let filters = lock(&self.0.filters).clone();
+        lock(&self.0.chain).process(&filters, &mut samples);
         let mut peak = 0.0f32;
         {
             let mut queue = lock(&self.0.queue);
@@ -88,7 +145,8 @@ impl Sink {
     }
 
     /// Adds the next samples to `mix`, `volume` times as loud, from where `place` is.
-    fn add_to(&self, mix: &mut [Sample], volume: f32, place: &mut Option<Place>) {
+    /// The volume goes from the first to the second.
+    fn add_to(&self, mix: &mut [Sample], volume: [f32; 2], place: &mut Option<Place>) {
         let queue = lock(&self.0.queue);
         let (len, end) = (queue.samples.len(), queue.pushed);
         let recent = end - len.min(PRIMED) as u64;
@@ -103,7 +161,10 @@ impl Sink {
             return;
         }
         let samples = queue.samples.range(len - ready..);
+        let step = (volume[1] - volume[0]) / mix.len().max(1) as f32;
+        let mut volume = volume[0];
         for (out, s) in mix.iter_mut().zip(samples) {
+            volume += step;
             out[0] += s[0] * volume;
             out[1] += s[1] * volume;
         }
@@ -121,8 +182,28 @@ struct Place {
 }
 
 /// Someone who takes the mix: each hears everything, at their own pace.
-#[derive(Default)]
-pub struct Listener(HashMap<String, Place>);
+pub struct Listener {
+    part: Part,
+    places: HashMap<String, Place>,
+    /// The volume left to what the computer plays, for voices to be heard.
+    ducked: f32,
+}
+
+impl Default for Listener {
+    fn default() -> Self {
+        Self::to(Part::All)
+    }
+}
+
+impl Listener {
+    pub fn to(part: Part) -> Self {
+        Self {
+            part,
+            places: HashMap::new(),
+            ducked: 1.0,
+        }
+    }
+}
 
 /// A level falls back by itself, by half every tenth of a second.
 fn faded(level: Option<(f32, Instant)>, now: Instant) -> f32 {
@@ -146,11 +227,76 @@ pub struct Audio {
     inputs: Mutex<HashMap<String, Input>>,
     /// Microphones are cut, whatever the scene.
     muted: AtomicBool,
+    desk: Mutex<Desk>,
+    monitor: Mutex<Option<Monitor>>,
+}
+
+/// Plays the monitored inputs; its thread ends by itself soon after this is dropped.
+struct Monitor {
+    device: String,
+    shared: Arc<Playing>,
+}
+
+#[derive(Default)]
+struct Playing {
+    stop: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Audio {
-    /// Starts the inputs `wanted` asks for and stops the others.
-    pub fn sync(&self, wanted: &[String]) {
+    /// Starts the inputs `wanted` asks for, stops the others, and follows the settings.
+    pub fn sync(self: &Arc<Self>, wanted: &[String], desk: &Desk) {
+        self.listen(wanted);
+        self.set(desk);
+        let heard = |name: &String| desk.inputs.get(name).is_some_and(|f| f.monitor);
+        let device = wanted.iter().any(heard).then_some(&desk.monitor);
+        let mut monitor = lock(&self.monitor);
+        if monitor.as_ref().map(|m| &m.device) != device {
+            *monitor = device.map(|d| self.play(d.clone()));
+        }
+    }
+
+    fn set(&self, desk: &Desk) {
+        let mut now = lock(&self.desk);
+        if *now != *desk {
+            now.clone_from(desk);
+        }
+        for (name, input) in lock(&self.inputs).iter() {
+            let wanted = desk.inputs.get(name).cloned().unwrap_or_default();
+            let mut filters = lock(&input.0.0.filters);
+            if *filters != wanted {
+                *filters = wanted;
+            }
+        }
+    }
+
+    fn play(self: &Arc<Self>, device: String) -> Monitor {
+        let shared = Arc::new(Playing::default());
+        #[cfg(windows)]
+        {
+            let (audio, shared, device) = (Arc::downgrade(self), shared.clone(), device.clone());
+            let play = move || monitor(&audio, &shared, &device);
+            // Without a thread nothing is heard, and nothing else suffers.
+            let _ = std::thread::Builder::new()
+                .name("monitor".into())
+                .spawn(play);
+        }
+        Monitor { device, shared }
+    }
+
+    /// Why monitored inputs are not heard, if something is wrong.
+    pub fn monitor_error(&self) -> Option<String> {
+        let monitor = lock(&self.monitor);
+        monitor.as_ref().and_then(|m| lock(&m.shared.error).clone())
+    }
+
+    fn listen(&self, wanted: &[String]) {
         let mut inputs = lock(&self.inputs);
         inputs.retain(|name, _| wanted.contains(name));
         for name in wanted {
@@ -199,20 +345,48 @@ impl Audio {
         frames: usize,
     ) -> Vec<Sample> {
         let mut mix = vec![[0.0; 2]; frames];
+        let (master, duck) = {
+            let desk = lock(&self.desk);
+            (desk.master, gain(-desk.duck_db.max(0.0)))
+        };
         let running = lock(&self.inputs);
+        let is_heard = |name: &str| inputs.iter().any(|(n, v)| n == name && *v > 0.0);
+        let speaks = !self.is_muted()
+            && running.iter().any(|(name, input)| {
+                !is_played(name) && is_heard(name) && input.0.level() > gain(VOICE_DB)
+            });
+        // Down in about 0.1 s, back up in about 1 s.
+        let (goal, time) = if speaks { (duck, 0.05) } else { (1.0, 0.4) };
+        let near = 1.0 - (-(frames as f32) / (time * RATE as f32)).exp();
+        let before = listener.ducked;
+        listener.ducked += (goal - before) * near;
         for (name, input) in running.iter() {
             // The same input twice is heard once, as loud as both.
             let volume = inputs.iter().filter(|(n, _)| n == name).map(|(_, v)| v);
-            let cut = self.is_muted() && name != DESKTOP;
-            let volume = if cut { 0.0 } else { volume.sum() };
-            let mut place = listener.0.get(name).copied();
+            let played = is_played(name);
+            let cut = match listener.part {
+                Part::All => self.is_muted() && !played,
+                Part::Voices => self.is_muted() || played,
+                Part::Played => !played,
+            };
+            let volume: f32 = if cut { 0.0 } else { volume.sum() };
+            let volume = match (listener.part, played) {
+                (Part::All, true) => [volume * before, volume * listener.ducked],
+                _ => [volume; 2],
+            };
+            let mut place = listener.places.get(name).copied();
             input.0.add_to(&mut mix, volume, &mut place);
             if let Some(place) = place {
-                listener.0.insert(name.clone(), place);
+                listener.places.insert(name.clone(), place);
             }
         }
+        let master = if listener.part == Part::All {
+            master
+        } else {
+            1.0
+        };
         for v in mix.iter_mut().flatten() {
-            *v = limited(*v);
+            *v = limited(*v * master);
         }
         mix
     }
@@ -227,6 +401,31 @@ fn limited(v: f32) -> f32 {
     }
     let room = 1.0 - KNEE;
     v.signum() * (KNEE + room * (over / room).tanh())
+}
+
+/// Plays the monitored inputs on `device` until told to stop.
+#[cfg(windows)]
+fn monitor(audio: &Weak<Audio>, playing: &Playing, device: &str) {
+    let mut listener = Listener::to(Part::Voices);
+    let mut next = |frames| {
+        let audio = audio.upgrade()?;
+        if playing.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let inputs: Vec<(String, f32)> = {
+            let desk = lock(&audio.desk);
+            let heard = desk.inputs.iter().filter(|(_, f)| f.monitor);
+            heard.map(|(name, _)| (name.clone(), 1.0)).collect()
+        };
+        *lock(&playing.error) = None;
+        Some(audio.mix(&mut listener, &inputs, frames))
+    };
+    while !playing.stop.load(Ordering::Relaxed) && audio.strong_count() > 0 {
+        if let Err(why) = crate::native::play(device, &mut next) {
+            *lock(&playing.error) = Some(why);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 fn start(name: String, sink: Sink) {
@@ -291,6 +490,51 @@ mod tests {
     }
 
     #[test]
+    fn tracks_hold_only_their_part() {
+        let audio = with("a", 0.2, PRIMED);
+        let sink = Sink::default();
+        sink.push(std::iter::repeat_n([0.1; 2], PRIMED));
+        lock(&audio.inputs).insert(format!("{APP}game.exe"), Input(sink));
+        let all = [("a".to_owned(), 1.0), (format!("{APP}game.exe"), 1.0)];
+        let hear = |part| audio.mix(&mut Listener::to(part), &all, 1)[0][0];
+        assert_eq!((hear(Part::Voices), hear(Part::Played)), (0.2, 0.1));
+        assert!((hear(Part::All) - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_computer_goes_down_when_someone_speaks() {
+        let audio = with(DESKTOP, 0.1, KEPT);
+        audio.set(&Desk {
+            duck_db: 20.0,
+            master: 0.5,
+            ..Default::default()
+        });
+        let all = [("a".to_owned(), 1.0), (DESKTOP.to_owned(), 1.0)];
+        let mut me = Listener::default();
+        assert!((audio.mix(&mut me, &all, 1)[0][0] - 0.05).abs() < 1e-3);
+        // Someone speaks, but nothing of it is left to hear.
+        audio.pretend("a", 0.5);
+        audio.mix(&mut me, &all, RATE);
+        assert!(me.ducked < 0.11, "{}", me.ducked);
+        audio.mute(true);
+        audio.mix(&mut me, &all, RATE * 4);
+        assert!(me.ducked > 0.99, "{}", me.ducked);
+    }
+
+    #[test]
+    fn filters_are_applied_to_their_input() {
+        let audio = with("a", 0.0, 0);
+        let mut desk = Desk::default();
+        desk.inputs.entry("a".into()).or_default().gain_db = 20.0;
+        audio.set(&desk);
+        lock(&audio.inputs)["a"]
+            .0
+            .push(std::iter::repeat_n([0.01; 2], PRIMED));
+        let mix = audio.mix(&mut Listener::default(), &[("a".into(), 1.0)], 1);
+        assert!((mix[0][0] - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
     fn two_listeners_hear_the_same() {
         let audio = with("a", 0.2, PRIMED);
         let all = [("a".to_owned(), 1.0)];
@@ -341,14 +585,37 @@ mod tests {
         assert_eq!(faded(None, now), 0.0);
     }
 
+    /// Listens to DIRECT_CAST_APP, the file name of a program that plays something.
+    #[test]
+    #[ignore]
+    fn one_real_program() {
+        #[cfg(windows)]
+        eprintln!(
+            "programs {:?}, outputs {:?}, encoders {:?}",
+            crate::native::playing_apps(),
+            crate::native::outputs(),
+            crate::native::video_encoders()
+        );
+        let name = format!("{APP}{}", std::env::var("DIRECT_CAST_APP").unwrap());
+        let audio = Arc::new(Audio::default());
+        audio.sync(std::slice::from_ref(&name), &Desk::default());
+        let mut loudest = 0.0f32;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            loudest = loudest.max(audio.level(&name));
+        }
+        eprintln!("loudest {loudest:.4}, {:?}", audio.error(&name));
+        assert_eq!(audio.error(&name), None);
+    }
+
     /// Listens to what this computer plays: only when asked, a build machine plays nothing.
     #[test]
     #[ignore]
     fn the_real_desktop_sound() {
         #[cfg(windows)]
         eprintln!("inputs: {:?}", crate::native::microphones());
-        let audio = Audio::default();
-        audio.sync(&[DESKTOP.into()]);
+        let audio = Arc::new(Audio::default());
+        audio.sync(&[DESKTOP.into()], &Desk::default());
         let start = Instant::now();
         let mut me = Listener::default();
         let (mut taken, mut heard, mut loudest) = (0, 0, 0.0f32);

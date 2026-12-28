@@ -288,6 +288,11 @@ fn decode_image(path: &Path) -> Result<Frame, String> {
 pub struct Devices {
     pub video: Vec<String>,
     pub audio: Vec<String>,
+    /// Devices that play, then programs that do.
+    pub outputs: Vec<String>,
+    /// Video encoders, by the names their makers gave.
+    pub encoders: Vec<String>,
+    pub apps: Vec<String>,
     /// Screens: name for Windows, name to show.
     pub monitors: Vec<(String, String)>,
     /// Titles of the open windows.
@@ -301,6 +306,9 @@ pub fn list_devices() -> Devices {
         Devices {
             video: crate::native::webcams(),
             audio: crate::native::microphones(),
+            outputs: crate::native::outputs(),
+            encoders: crate::native::video_encoders(),
+            apps: crate::native::playing_apps(),
             monitors: crate::native::monitors(),
             windows: crate::native::windows(),
         }

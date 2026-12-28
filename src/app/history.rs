@@ -88,6 +88,7 @@ impl History {
         // Settings, not edits.
         self.now.transition = scenes.transition;
         self.now.transition_ms = scenes.transition_ms;
+        self.now.desk.clone_from(&scenes.desk);
         *scenes = self.now.clone();
     }
 }

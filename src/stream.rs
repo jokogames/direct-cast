@@ -94,6 +94,8 @@ pub fn resolve_encoder(wanted: Encoder, nvenc_ok: impl FnOnce() -> bool) -> (Enc
 pub struct StreamSettings {
     /// The ffmpeg to go through, and what it encodes with; none means Windows and ourselves.
     pub ffmpeg: Option<(PathBuf, Encoder)>,
+    /// The encoder of Windows to use, by its name; empty for the best one that works.
+    pub encoder: String,
     pub bitrate_kbps: u32,
     pub canvas: Canvas,
     pub fps: u32,
@@ -101,11 +103,16 @@ pub struct StreamSettings {
     pub url: String,
     /// Record there rather than stream.
     pub file: Option<PathBuf>,
+    pub audio_kbps: u32,
+    /// Record microphones and what the computer plays on tracks of their own too.
+    pub tracks: bool,
 }
 
 #[derive(Default)]
 pub struct StreamStats {
     pub frames: AtomicU64,
+    /// What compresses the pictures, once known.
+    pub encoder: Mutex<String>,
     /// Pictures left out because the computer could not keep up.
     pub skipped: AtomicU64,
     pub stopped: AtomicBool,
@@ -165,6 +172,10 @@ impl Stream {
 
         let (canvas, fps) = (settings.canvas, settings.fps);
         let stats = Arc::new(StreamStats::default());
+        *lock(&stats.encoder) = match encoder {
+            Encoder::Nvenc => "ffmpeg, NVENC".into(),
+            Encoder::X264 => "ffmpeg, x264".into(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
 
         {
@@ -275,7 +286,31 @@ impl Stream {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+            // Tests leave no trace on the computer they run on.
+            if !cfg!(test)
+                && let Ok(dir) = crate::config::data_dir()
+            {
+                // Only helps to understand a problem: without it, everything still works.
+                let _ = std::fs::write(dir.join("last-stream.log"), self.report());
+            }
         }
+    }
+
+    /// How it went, without the stream key: the lines were masked as they came.
+    fn report(&self) -> String {
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let error = lock(&self.stats.error).clone();
+        let mut lines = vec![
+            format!("Direct Cast {}", env!("CARGO_PKG_VERSION")),
+            format!("length: {} s", self.started.elapsed().as_secs()),
+            format!("encoder: {}", lock(&self.stats.encoder)),
+            format!("pictures: {}", count(&self.stats.frames)),
+            format!("left out: {}", count(&self.stats.skipped)),
+            format!("error: {}", error.as_deref().unwrap_or("none")),
+            String::new(),
+        ];
+        lines.extend(lock(&self.stats.log).iter().cloned());
+        lines.join("\n")
     }
 }
 
@@ -337,7 +372,8 @@ fn ffmpeg_args(s: &StreamSettings, encoder: Encoder, audio: SocketAddr) -> Vec<S
     ]);
     push(&["-b:v", &format!("{b}k"), "-maxrate", &format!("{b}k")]);
     push(&["-bufsize", &format!("{}k", b * 2)]);
-    push(&["-c:a", "aac", "-b:a", "128k", "-ar", "48000"]);
+    let sound = format!("{}k", s.audio_kbps);
+    push(&["-c:a", "aac", "-b:a", &sound, "-ar", "48000"]);
     push(&["-f", "flv", &s.url]);
     a
 }
@@ -449,6 +485,9 @@ mod tests {
             fps: 30,
             url: "rtmp://live.twitch.tv/app/live_secret".into(),
             file: None,
+            audio_kbps: 128,
+            encoder: String::new(),
+            tracks: false,
         }
     }
 
@@ -600,6 +639,9 @@ mod tests {
             fps: 30,
             url: out.display().to_string(),
             file: None,
+            audio_kbps: 128,
+            encoder: String::new(),
+            tracks: false,
         };
         let mut stream =
             Stream::start(settings, Arc::new(RwLock::new(sc)), media, Arc::default()).unwrap();

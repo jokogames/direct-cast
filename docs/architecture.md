@@ -13,6 +13,7 @@
 | `native/` | Ce que Windows donne directement : écrans (duplication du bureau, plus le curseur), fenêtres (Windows Graphics Capture), webcams (Media Foundation). Le seul endroit avec de l'`unsafe`. |
 | `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, lui sert le son mixé par une connexion locale, lit son journal. |
 | `audio.rs` | Entrées audio écoutées, niveaux, mixage à 48 kHz stéréo. La capture elle-même est dans `native/sound.rs` (WASAPI). |
+| `audio/filters.rs`, `app/sound.rs` | Ce qui est fait à chaque entrée avant le mixage, et l'onglet Son qui le règle. |
 | `stream/direct.rs` | Diffusion et enregistrement sans ffmpeg : cadence, encodeurs de Windows (`native/encode.rs`), mise en ordre et envoi. |
 | `h264.rs`, `rtmp.rs` | Mise en forme H.264 et AAC pour RTMP, et le protocole lui-même. |
 | `app/stage.rs`, `app/shape.rs`, `app/history.rs` | L'aperçu à la souris et au clavier, sa géométrie (aimantation, poignées), annuler et rétablir. |
@@ -30,7 +31,7 @@
 - **Tâches de fond** : un thread par appel Twitch (connexion, restauration de session, récupération de la clé).
 - **Captures** : un thread par chose filmée, qui garde la dernière image et recommence seul après un problème.
 - **Flux** : un thread compose et écrit les images dans stdin de ffmpeg, cadencé sur l'heure de départ ; un second lit stderr de ffmpeg pour le journal ; un troisième mixe le son sur la même horloge.
-- **Son** : un thread par entrée utilisée par une scène, arrêté quand plus aucune ne s'en sert.
+- **Son** : un thread par entrée utilisée par une scène, arrêté quand plus aucune ne s'en sert. Il applique aussi les filtres. Un de plus joue les micros écoutés, s'il y en a.
 - **Enregistrement** : les mêmes threads que le flux, en double, avec leur propre encodeur : l'un peut s'arrêter ou échouer sans toucher à l'autre. Chacun écoute le mixage à son rythme (`audio::Listener`).
 - **Chat** : un thread qui écoute, et se reconnecte seul.
 - **Raccourcis globaux** : un thread, qui dort tant qu'aucun n'est réglé.

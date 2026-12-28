@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::Desk;
 use crate::hotkeys::Combo;
 
 pub use draw::{Renderer, fit_in_box, place};
@@ -339,6 +340,9 @@ pub struct SceneCollection {
     pub transition: Transition,
     #[serde(default = "transition_ms")]
     pub transition_ms: u32,
+    /// Settings of the sound, the same in every scene.
+    #[serde(default)]
+    pub desk: Desk,
     /// The scene being left, and since when.
     #[serde(skip)]
     pub leaving: Option<(usize, Instant)>,
@@ -362,6 +366,7 @@ impl SceneCollection {
             canvas,
             transition: Transition::default(),
             transition_ms: transition_ms(),
+            desk: Desk::default(),
             leaving: None,
             revision: 1,
         }

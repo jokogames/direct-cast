@@ -18,6 +18,7 @@ const AAC_FRAME: u32 = 1024;
 /// Of the header left empty at the start: a size on 8 bytes fits.
 const ROOM: usize = 16;
 const VIDEO: u32 = 1;
+/// The first one: others follow.
 const SOUND: u32 = 2;
 /// For decoders: everything can start here, or only what came before allows it.
 const KEY: u32 = 0x0200_0000;
@@ -83,7 +84,8 @@ pub struct Mp4<W: Write + Seek> {
     begun: Option<(Vec<u8>, Duration)>,
     held: Option<Held>,
     video: Track,
-    sound: Track,
+    /// Several mixes of the same moment, by name; players play the first.
+    sounds: Vec<(String, Track)>,
     aac: [u8; 2],
     fragments: u32,
     /// Where the empty header is.
@@ -91,7 +93,7 @@ pub struct Mp4<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> Mp4<W> {
-    pub fn new(out: W, size: (u32, u32), fps: u32, aac: [u8; 2]) -> Self {
+    pub fn new(out: W, size: (u32, u32), fps: u32, aac: [u8; 2], sounds: &[&str]) -> Self {
         Self {
             out,
             at: 0,
@@ -100,7 +102,10 @@ impl<W: Write + Seek> Mp4<W> {
             begun: None,
             held: None,
             video: Track::default(),
-            sound: Track::default(),
+            sounds: sounds
+                .iter()
+                .map(|s| (format!("{s}\0"), Track::default()))
+                .collect(),
             aac,
             fragments: 0,
             room: 0,
@@ -151,12 +156,13 @@ impl<W: Write + Seek> Mp4<W> {
     }
 
     /// Adds a piece of sound. Pieces follow each other without a gap from the first picture on.
-    pub fn sound(&mut self, time: Duration, encoded: &[u8]) {
+    pub fn sound(&mut self, track: usize, time: Duration, encoded: &[u8]) {
         let half = Duration::from_millis(10);
         if let Some((_, start)) = &self.begun
-            && (!self.sound.samples.is_empty() || time + half >= *start)
+            && let Some((_, track)) = self.sounds.get_mut(track)
+            && (!track.samples.is_empty() || time + half >= *start)
         {
-            self.sound.push(encoded, AAC_FRAME, true);
+            track.push(encoded, AAC_FRAME, true);
         }
     }
 
@@ -169,9 +175,15 @@ impl<W: Write + Seek> Mp4<W> {
         self.write(&contents)
     }
 
+    /// Pictures, then each sound, with their numbers in the file.
+    fn tracks(&self) -> impl Iterator<Item = (u32, &Track)> {
+        let sounds = self.sounds.iter().map(|(_, track)| track);
+        (VIDEO..).zip(std::iter::once(&self.video).chain(sounds))
+    }
+
     /// Writes what waits as a fragment.
     fn fragment(&mut self) -> io::Result<()> {
-        if self.video.waiting + self.sound.waiting == 0 {
+        if self.tracks().all(|(_, t)| t.waiting == 0) {
             return Ok(());
         }
         self.fragments += 1;
@@ -180,10 +192,11 @@ impl<W: Write + Seek> Mp4<W> {
         let data = blank.len() as u32 + 8;
         let description = self.description(data);
         self.write(&description)?;
-        let len = self.video.data.len() + self.sound.data.len() + 8;
+        let len = self.tracks().map(|(_, t)| t.data.len()).sum::<usize>() + 8;
         self.write(&[&be(len as u32)[..], b"mdat"].concat())?;
         let mut offset = self.at;
-        for track in [&mut self.video, &mut self.sound] {
+        let sounds = self.sounds.iter_mut().map(|(_, track)| track);
+        for track in std::iter::once(&mut self.video).chain(sounds) {
             if track.waiting > 0 {
                 track.chunks.push(Chunk {
                     offset,
@@ -208,7 +221,7 @@ impl<W: Write + Seek> Mp4<W> {
     fn description(&self, data: u32) -> Vec<u8> {
         let mut parts = vec![full(b"mfhd", 0, 0, &[&be(self.fragments)])];
         let mut data = data;
-        for (id, track) in [(VIDEO, &self.video), (SOUND, &self.sound)] {
+        for (id, track) in self.tracks() {
             if track.waiting == 0 {
                 continue;
             }
@@ -251,39 +264,38 @@ impl<W: Write + Seek> Mp4<W> {
 
     /// The `moov`: what is in the file, or only what fragments will hold.
     fn contents(&self, fragmented: bool) -> Vec<u8> {
-        let millis = |track: &Track, scale: u32| (track.length() * 1000 / u64::from(scale)) as u32;
-        let video = millis(&self.video, VIDEO_SCALE);
-        let sound = millis(&self.sound, RATE as u32);
+        let length = self.tracks().map(|(id, track)| millis(id, track)).max();
+        let last = VIDEO + self.sounds.len() as u32;
         let head = [
             &[0; 8][..], // made at an unknown time
             &be(1000),
-            &be(video.max(sound)),
+            &be(length.unwrap_or(0)),
             &be(0x1_0000), // speed
             &[1, 0],       // volume
             &[0; 10],
             &MATRIX,
             &[0; 24],
-            &be(SOUND + 1),
+            &be(last + 1),
         ]
         .concat();
         let head = full(b"mvhd", 0, 0, &[&head]);
-        let video = self.track(VIDEO, video);
-        let sound = self.track(SOUND, sound);
-        let extends = [VIDEO, SOUND].map(|id| {
-            let defaults = [be(id), be(1), be(0), be(0), be(0)].concat();
-            full(b"trex", 0, 0, &[&defaults])
-        });
-        let extends = boxed(b"mvex", &[&extends[0], &extends[1]]);
-        let extends = if fragmented { &extends[..] } else { &[] };
-        boxed(b"moov", &[&head, &video, &sound, extends])
+        let mut parts = vec![head];
+        parts.extend(self.tracks().map(|(id, track)| self.track(id, track)));
+        if fragmented {
+            let extends = (VIDEO..=last).flat_map(|id| {
+                let defaults = [be(id), be(1), be(0), be(0), be(0)].concat();
+                full(b"trex", 0, 0, &[&defaults])
+            });
+            parts.push(boxed(b"mvex", &[&extends.collect::<Vec<u8>>()]));
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        boxed(b"moov", &parts)
     }
 
-    fn track(&self, id: u32, millis: u32) -> Vec<u8> {
+    fn track(&self, id: u32, track: &Track) -> Vec<u8> {
         let is_video = id == VIDEO;
-        let (track, scale) = match is_video {
-            true => (&self.video, VIDEO_SCALE),
-            false => (&self.sound, RATE as u32),
-        };
+        let millis = millis(id, track);
+        let scale = scale(id);
         let (width, height) = if is_video { self.size } else { (0, 0) };
         let volume = if is_video { [0, 0] } else { [1, 0] };
         let head = [
@@ -291,7 +303,9 @@ impl<W: Write + Seek> Mp4<W> {
             &be(id),
             &[0; 4],
             &be(millis),
-            &[0; 12],
+            &[0; 11],
+            // Sounds replace each other: only one is to be played.
+            &[u8::from(!is_video)],
             &volume,
             &[0; 2],
             &MATRIX,
@@ -299,14 +313,20 @@ impl<W: Write + Seek> Mp4<W> {
             &be(height << 16),
         ]
         .concat();
-        let head = full(b"tkhd", 0, 3, &[&head]);
+        let on = if id <= SOUND { 3 } else { 2 };
+        let head = full(b"tkhd", 0, on, &[&head]);
         // The length on 8 bytes: 90 000 a second fill 4 in 13 hours.
         let length = track.length().to_be_bytes();
         let undefined = [0x55, 0xC4, 0, 0]; // the language
         let clock = full(b"mdhd", 1, 0, &[&[0; 16], &be(scale), &length, &undefined]);
+        let name = |i: u32| {
+            self.sounds
+                .get(i as usize)
+                .map_or(&b"\0"[..], |(n, _)| n.as_bytes())
+        };
         let (kind, name, media) = match is_video {
             true => (b"vide", &b"Video\0"[..], full(b"vmhd", 0, 1, &[&[0; 8]])),
-            false => (b"soun", &b"Sound\0"[..], full(b"smhd", 0, 0, &[&[0; 4]])),
+            false => (b"soun", name(id - SOUND), full(b"smhd", 0, 0, &[&[0; 4]])),
         };
         let handler = full(b"hdlr", 0, 0, &[&[0; 4], kind, &[0; 12], name]);
         let here = full(b"url ", 0, 1, &[]);
@@ -354,6 +374,18 @@ impl<W: Write + Seek> Mp4<W> {
         let stream = [&[3, 25, 0, 2, 0][..], &decoder, &[6, 1, 2]].concat();
         boxed(b"mp4a", &[&about, &full(b"esds", 0, 0, &[&stream])])
     }
+}
+
+fn scale(id: u32) -> u32 {
+    if id == VIDEO {
+        VIDEO_SCALE
+    } else {
+        RATE as u32
+    }
+}
+
+fn millis(id: u32, track: &Track) -> u32 {
+    (track.length() * 1000 / u64::from(scale(id))) as u32
 }
 
 /// The `stbl`: how to find each sample already in the file.
@@ -455,13 +487,14 @@ mod tests {
         let whole = [
             0, 0, 1, 0x67, 100, 0, 31, 9, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 0xAA,
         ];
-        let mut mp4 = Mp4::new(out, (1280, 720), 30, [0x11, 0x90]);
+        let mut mp4 = Mp4::new(out, (1280, 720), 30, [0x11, 0x90], &["Mix", "PC"]);
         for n in 0..15u64 {
             let time = Duration::from_nanos(n * 1_000_000_000 / 30);
             let partial = [0, 0, 1, 0x41, 0xBB, n as u8 + 1];
             let data = if n % 5 == 0 { &whole[..] } else { &partial };
             mp4.picture(time, data).unwrap();
-            mp4.sound(time, &[0xCC; 7]);
+            mp4.sound(0, time, &[0xCC; 7]);
+            mp4.sound(1, time, &[0xDD; 9]);
         }
         if end {
             assert!(mp4.finish().unwrap());
@@ -491,8 +524,14 @@ mod tests {
 
     #[test]
     fn nothing_is_kept_before_a_whole_picture() {
-        let mut mp4 = Mp4::new(Cursor::new(Vec::new()), (1280, 720), 30, [0x11, 0x90]);
-        mp4.sound(Duration::ZERO, &[1]);
+        let mut mp4 = Mp4::new(
+            Cursor::new(Vec::new()),
+            (1280, 720),
+            30,
+            [0x11, 0x90],
+            &["Mix"],
+        );
+        mp4.sound(0, Duration::ZERO, &[1]);
         mp4.picture(Duration::ZERO, &[0, 0, 1, 0x41, 9]).unwrap();
         assert!(!mp4.finish().unwrap());
     }

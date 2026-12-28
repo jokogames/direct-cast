@@ -25,6 +25,9 @@ fn builtin_client_id() -> &'static str {
 /// The frame rates offered.
 pub const FPS_CHOICES: [u32; 2] = [30, 60];
 
+/// The bitrates of sound that Windows encodes, in kb/s: Twitch takes no more than 160.
+pub const AUDIO_CHOICES: [u32; 3] = [96, 128, 160];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoder {
     Nvenc,
@@ -38,11 +41,17 @@ pub struct Config {
     pub twitch_client_id: String,
     /// Stream through ffmpeg, as before Direct Cast did it all by itself.
     pub use_ffmpeg: bool,
+    /// The encoder of Windows to use without ffmpeg, by its name; empty for the best one.
+    pub windows_encoder: String,
     /// What ffmpeg encodes with.
     pub encoder: Encoder,
     pub video_bitrate_kbps: u32,
     /// The bitrate of recordings: the disk takes much more than the network.
     pub record_kbps: u32,
+    /// The bitrate of the sound, in kb/s.
+    pub audio_kbps: u32,
+    /// Recordings also hold microphones and what the computer plays, each on its own track.
+    pub separate_tracks: bool,
     /// Frames per second of the stream (30 or 60).
     pub fps: u32,
     /// Show the infos of the stream before it starts.
@@ -60,9 +69,12 @@ impl Default for Config {
         Self {
             twitch_client_id: builtin_client_id().to_owned(),
             use_ffmpeg: false,
+            windows_encoder: String::new(),
             encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
             record_kbps: 12_000,
+            audio_kbps: 160,
+            separate_tracks: false,
             fps: 30,
             check_infos: true,
             ffmpeg_path: String::new(),
@@ -92,6 +104,9 @@ impl Config {
             .unwrap_or_default();
         if !FPS_CHOICES.contains(&cfg.fps) {
             cfg.fps = 30;
+        }
+        if !AUDIO_CHOICES.contains(&cfg.audio_kbps) {
+            cfg.audio_kbps = 160;
         }
         if let Some(id) = env_client_id.map(str::trim).filter(|id| !id.is_empty()) {
             cfg.twitch_client_id = id.to_owned();
@@ -224,6 +239,9 @@ mod tests {
             encoder: Encoder::X264,
             video_bitrate_kbps: 4500,
             record_kbps: 20_000,
+            audio_kbps: 96,
+            separate_tracks: true,
+            windows_encoder: "NVIDIA H.264 Encoder MFT".into(),
             fps: 60,
             check_infos: false,
             ffmpeg_path: r"C:\ffmpeg\ffmpeg.exe".into(),

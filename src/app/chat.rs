@@ -7,7 +7,7 @@ use egui::text::LayoutJob;
 use egui::{Align, Color32, Key, Layout, RichText, TextFormat};
 use egui_phosphor::regular as icon;
 
-use super::{Auth, DirectCastApp, Msg};
+use super::{Auth, DirectCastApp, Msg, Tab};
 use crate::lang::t;
 use crate::theme::{self, MUTED, TEXT, WARN};
 use crate::twitch::chat::{Chat, Event, LONGEST_MESSAGE, Line, Role};
@@ -126,21 +126,39 @@ impl DirectCastApp {
         }
     }
 
-    /// The two tabs of the right panel, once there is a chat to show.
+    /// The tab shown on the right: there is a chat once logged in.
+    pub(super) fn tab(&self) -> Tab {
+        match self.tab {
+            Tab::Chat if !matches!(self.auth, Auth::LoggedIn(_)) => Tab::Settings,
+            tab => tab,
+        }
+    }
+
+    pub(super) fn show_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.talk.open = self.tab() == Tab::Chat;
+    }
+
+    /// The tabs of the right panel.
     pub(super) fn tabs(&mut self, ui: &mut egui::Ui) {
         let unread = match self.talk.unread {
             0 => String::new(),
             n => format!(" ({n})"),
         };
-        let settings = format!("{}  {}", icon::SLIDERS, t("Settings", "Réglages"));
-        let chat = format!("{}  Chat{unread}", icon::CHAT_CIRCLE_TEXT);
-        ui.columns(2, |sides| {
-            for (ui, (open, label)) in sides.iter_mut().zip([(false, settings), (true, chat)]) {
-                let shown = self.talk.open == open;
+        let mut tabs = vec![
+            (Tab::Settings, t("Settings", "Réglages").to_owned()),
+            (Tab::Sound, t("Sound", "Son").to_owned()),
+        ];
+        if matches!(self.auth, Auth::LoggedIn(_)) {
+            tabs.push((Tab::Chat, format!("Chat{unread}")));
+        }
+        ui.columns(tabs.len(), |sides| {
+            for (ui, (tab, label)) in sides.iter_mut().zip(tabs) {
+                let shown = self.tab() == tab;
                 let size = egui::vec2(ui.available_width(), 28.0);
-                let tab = egui::Button::new(label).selected(shown).min_size(size);
-                if ui.add(tab).clicked() {
-                    self.talk.open = open;
+                let button = egui::Button::new(label).selected(shown).min_size(size);
+                if ui.add(button).clicked() {
+                    self.show_tab(tab);
                 }
             }
         });

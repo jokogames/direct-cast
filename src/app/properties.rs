@@ -9,7 +9,6 @@ use egui_phosphor::regular as icon;
 
 use super::views::kind_icon;
 use super::{DirectCastApp, device_combo, file_name, pick_image};
-use crate::audio::DESKTOP;
 use crate::config::{Config, Encoder, FPS_CHOICES};
 use crate::hotkeys::Combo;
 use crate::lang::t;
@@ -23,7 +22,11 @@ use crate::theme::{self, Accent, MUTED, WARN};
 const LABEL_WIDTH: f32 = 82.0;
 
 /// A line of settings: its label, then what `add` puts, given the label's id to be named by.
-fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, Id) -> R) -> R {
+pub(super) fn field<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui, Id) -> R,
+) -> R {
     ui.horizontal(|ui| {
         let size = egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y);
         let layout = egui::Layout::left_to_right(egui::Align::Center);
@@ -45,7 +48,7 @@ fn text_field(ui: &mut egui::Ui, label: &str, text: &mut String) -> bool {
     })
 }
 
-fn slider(
+pub(super) fn slider(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
@@ -61,7 +64,7 @@ fn slider(
 }
 
 /// A slider in percent for a value from 0 to `max` (1 is 100 %).
-fn percent(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32) -> bool {
+pub(super) fn percent(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32) -> bool {
     let mut shown = (*value * 100.0).round();
     let changed = slider(ui, label, &mut shown, 0.0..=max * 100.0, " %");
     if changed {
@@ -111,7 +114,7 @@ fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, all: &[(T, &str
 }
 
 /// A part of a card that folds away.
-fn section(
+pub(super) fn section(
     ui: &mut egui::Ui,
     title: &str,
     open: bool,
@@ -331,6 +334,24 @@ fn look_properties(ui: &mut egui::Ui, look: &mut Look, canvas: Canvas) -> bool {
     changed
 }
 
+/// Encoders under the names people know rather than those of Windows.
+pub(super) fn encoder_label(name: &str) -> String {
+    let known = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if known(&["ffmpeg"]) {
+        name.to_owned()
+    } else if known(&["NVIDIA"]) {
+        "NVENC (NVIDIA)".into()
+    } else if known(&["AMD"]) {
+        "AMF (AMD)".into()
+    } else if known(&["Intel"]) {
+        "Quick Sync (Intel)".into()
+    } else if name == "H264 Encoder MFT" {
+        t("Processor (slower)", "Processeur (plus lent)").into()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn transition_settings(ui: &mut egui::Ui, scenes: &mut SceneCollection) {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -429,19 +450,15 @@ impl DirectCastApp {
                 }
             }
             SourceKind::Audio { device, volume } => {
-                if device == DESKTOP {
-                    ui.small(t(
-                        "Everything this computer plays.",
-                        "Tout ce que joue cet ordinateur.",
-                    ));
-                } else {
-                    changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
-                    self.refresh_button(ui);
-                }
+                changed |= self.sound_device(ui, device);
                 changed |= percent(ui, "Volume", volume, 2.0);
                 theme::meter(ui, self.audio.level(device) * *volume);
                 if let Some(e) = self.audio.error(device) {
                     ui.colored_label(WARN, e);
+                }
+                let more = t("More sound settings", "Plus de réglages du son");
+                if ui.button(format!("{}  {more}", icon::FADERS)).clicked() {
+                    self.show_tab(super::Tab::Sound);
                 }
             }
         }
@@ -462,7 +479,7 @@ impl DirectCastApp {
         changed
     }
 
-    fn refresh_button(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn refresh_button(&mut self, ui: &mut egui::Ui) {
         let refresh = t("Refresh the list", "Actualiser la liste");
         if ui.small_button(refresh).clicked() {
             self.refresh_devices();
@@ -629,31 +646,39 @@ impl DirectCastApp {
             });
             ui.end_row();
             let label = ui.label(t("Encoder", "Encodeur"));
-            let choices = [
-                (
-                    false,
-                    Encoder::Nvenc,
-                    t("Windows (automatic)", "Windows (automatique)"),
-                ),
-                (true, Encoder::Nvenc, "ffmpeg, NVENC"),
-                (true, Encoder::X264, "ffmpeg, x264"),
-            ];
             let config = &mut self.config;
-            // ffmpeg's encoder does not matter without ffmpeg.
-            let chosen = |c: &Config, (with, encoder, _): &(bool, Encoder, &str)| {
-                c.use_ffmpeg == *with && (!with || c.encoder == *encoder)
+            let best = t("Automatic", "Automatique").to_owned();
+            // With ffmpeg or not, ffmpeg's encoder, that of Windows, and what to show.
+            let mut choices = vec![(false, Encoder::Nvenc, String::new(), best)];
+            for name in &self.devices.encoders {
+                let shown = encoder_label(name);
+                choices.push((false, Encoder::Nvenc, name.clone(), shown));
+            }
+            for (encoder, shown) in [
+                (Encoder::Nvenc, "ffmpeg, NVENC"),
+                (Encoder::X264, "ffmpeg, x264"),
+            ] {
+                choices.push((true, encoder, String::new(), shown.to_owned()));
+            }
+            let is_chosen = |c: &Config, (with, encoder, name, _): &(bool, Encoder, String, _)| {
+                let same = match with {
+                    true => c.encoder == *encoder,
+                    false => c.windows_encoder == *name,
+                };
+                c.use_ffmpeg == *with && same
             };
-            let now = choices.iter().find(|c| chosen(config, c));
+            let now = choices.iter().find(|c| is_chosen(config, c));
+            // One chosen earlier may be gone, with its graphics card.
+            let shown = now.map_or(encoder_label(&config.windows_encoder), |c| c.3.clone());
             egui::ComboBox::from_id_salt("encoder")
-                .selected_text(now.map_or("", |c| c.2))
+                .selected_text(shown)
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for choice in &choices {
-                        if ui
-                            .selectable_label(chosen(config, choice), choice.2)
-                            .clicked()
-                        {
+                        let chosen = is_chosen(config, choice);
+                        if ui.selectable_label(chosen, &choice.3).clicked() {
                             (config.use_ffmpeg, config.encoder) = (choice.0, choice.1);
+                            config.windows_encoder.clone_from(&choice.2);
                             save = true;
                         }
                     }

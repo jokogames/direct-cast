@@ -7,8 +7,9 @@ use eframe::egui;
 use egui::{Align, CornerRadius, Layout, Margin, RichText};
 use egui_phosphor::regular as icon;
 
-use super::{Auth, DirectCastApp, needs_client_id, pick_image};
-use crate::audio::DESKTOP;
+use super::properties::encoder_label;
+use super::{Auth, DirectCastApp, Tab, needs_client_id, pick_image};
+use crate::audio::{self, DESKTOP};
 use crate::lang::t;
 use crate::scene::{Canvas, CaptureDevice, Scene, Source, SourceKind};
 use crate::sync::{lock, write};
@@ -19,7 +20,7 @@ pub(super) fn kind_icon(kind: &SourceKind) -> &'static str {
         SourceKind::Text { .. } => icon::TEXT_T,
         SourceKind::Image { .. } => icon::IMAGE,
         SourceKind::Capture { device } => device_icon(device),
-        SourceKind::Audio { device, .. } if device == DESKTOP => icon::SPEAKER_HIGH,
+        SourceKind::Audio { device, .. } if audio::is_played(device) => icon::SPEAKER_HIGH,
         SourceKind::Audio { .. } => icon::MICROPHONE,
     }
 }
@@ -67,13 +68,17 @@ impl DirectCastApp {
             .size_range(270.0..=420.0)
             .frame(theme::bar(theme::PANEL))
             .show(ui, |ui| {
-                if matches!(self.auth, Auth::LoggedIn(_)) {
-                    self.tabs(ui);
-                    if self.talk.open {
-                        return self.chat_panel(ui);
+                self.tabs(ui);
+                let area = egui::ScrollArea::vertical();
+                match self.tab() {
+                    Tab::Chat => self.chat_panel(ui),
+                    Tab::Sound => {
+                        area.id_salt("sound").show(ui, |ui| self.sound_panel(ui));
+                    }
+                    Tab::Settings => {
+                        area.show(ui, |ui| self.settings_panel(ui));
                     }
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
             });
         if self.show_log {
             egui::Panel::bottom("log")
@@ -267,10 +272,11 @@ impl DirectCastApp {
             );
             ui.label(
                 RichText::new(format!(
-                    "{} kb/s  ·  {} {}",
+                    "{} kb/s  ·  {} {}  ·  {}",
                     self.config.video_bitrate_kbps,
                     frames.checked_div(secs).unwrap_or(0),
                     t("fps", "i/s"),
+                    encoder_label(&lock(&s.stats.encoder)),
                 ))
                 .color(MUTED),
             );

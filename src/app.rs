@@ -5,6 +5,7 @@ mod history;
 mod infos;
 mod properties;
 mod shape;
+mod sound;
 mod stage;
 mod views;
 
@@ -97,6 +98,7 @@ pub struct DirectCastApp {
     show_shortcuts: bool,
     infos: Infos,
     talk: Talk,
+    tab: Tab,
     /// Listens to the global shortcuts, and what it was last asked.
     #[cfg(windows)]
     hotkeys: Option<native::Hotkeys>,
@@ -128,6 +130,15 @@ pub struct DirectCastApp {
 /// A built-in or saved Client ID makes the field an advanced option.
 fn needs_client_id(known: &str) -> bool {
     known.trim().is_empty()
+}
+
+/// What the right panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Settings,
+    Sound,
+    Chat,
 }
 
 /// A selection no scene is long enough for.
@@ -229,6 +240,7 @@ impl DirectCastApp {
             show_shortcuts: false,
             infos: Infos::default(),
             talk: Talk::default(),
+            tab: Tab::default(),
             #[cfg(windows)]
             hotkeys: None,
             #[cfg(windows)]
@@ -397,6 +409,9 @@ impl DirectCastApp {
             fps: self.config.fps,
             url,
             file: None,
+            audio_kbps: self.config.audio_kbps,
+            encoder: self.config.windows_encoder.clone(),
+            tracks: false,
         };
         let (scenes, media) = (self.scenes.clone(), self.media.clone());
         match Stream::start(settings, scenes, media, self.audio.clone()) {
@@ -443,6 +458,9 @@ impl DirectCastApp {
             fps: self.config.fps,
             url: String::new(),
             file: Some(path.clone()),
+            audio_kbps: self.config.audio_kbps,
+            encoder: self.config.windows_encoder.clone(),
+            tracks: self.config.separate_tracks,
         };
         let (scenes, media) = (self.scenes.clone(), self.media.clone());
         let stream = Stream::start(settings, scenes, media, self.audio.clone())?;
@@ -648,7 +666,7 @@ impl eframe::App for DirectCastApp {
             self.media
                 .sync_captures(sc.canvas, self.config.fps, &sc.wanted_captures());
             let audio = sc.wanted_audio();
-            self.audio.sync(&audio);
+            self.audio.sync(&audio, &sc.desk);
             // Meters move by themselves, like captures.
             sc.is_moving() || self.preview_moved || !audio.is_empty()
         };
@@ -763,6 +781,8 @@ mod tests {
                 .push(Source::new(name, kind, canvas));
         }
         scenes.scenes[0].sources[1].visible = false;
+        let voice = audio::Filters::clear_voice();
+        scenes.desk.inputs.insert("Micro".into(), voice);
         for (shot, size, login) in [
             ("main", [1400.0, 820.0], false),
             ("small", [960.0, 600.0], false),
@@ -771,6 +791,7 @@ mod tests {
             ("infos", [1366.0, 768.0], false),
             ("shortcuts", [1366.0, 900.0], false),
             ("chat", [1366.0, 768.0], false),
+            ("sound", [1366.0, 1500.0], false),
         ] {
             let mut builder = egui_kittest::Harness::builder()
                 .with_size(size)
@@ -799,7 +820,11 @@ mod tests {
                     app.pretend_login();
                     app.infos.open = shot == "infos";
                     app.show_shortcuts = shot == "shortcuts";
-                    app.talk.open = shot == "chat";
+                    app.show_tab(match shot {
+                        "chat" => Tab::Chat,
+                        "sound" => Tab::Sound,
+                        _ => Tab::Settings,
+                    });
                 }
                 app.audio.pretend(audio::DESKTOP, 0.3);
                 app.update_preview(&ui.ctx().clone());

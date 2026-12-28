@@ -26,6 +26,13 @@ Pas de secret client dans un exécutable distribué, pas de serveur HTTP local. 
 ## Jetons dans le Gestionnaire d'identification Windows
 Plutôt qu'un fichier en clair dans le dossier de configuration.
 
+## Réglages du son par entrée, pas par scène
+Un micro se règle une fois : ses filtres sont rangés par entrée (`SceneCollection::desk`), le volume et la coupure restent à la source, donc à la scène. Les filtres tournent dans le thread de l'entrée, une seule fois quel que soit le nombre de ceux qui écoutent. La réduction de bruit est RNNoise, dans sa version Rust (`nnnoiseless`), qui ajoute 10 ms.
+
+Le son d'un seul programme passe par la capture par processus de Windows, retrouvé par le nom de son fichier pour marcher encore après un redémarrage.
+
+Les pistes séparées ne sont ni baissées quand on parle ni touchées par le volume général : elles servent au montage. La première piste est celle que les lecteurs jouent.
+
 ## Piste audio silencieuse
 Twitch attend une piste audio. Sans source audio, le mixage donne du silence.
 
@@ -39,7 +46,7 @@ Un Client ID Twitch n'est pas un secret. Le compiler via la variable `TWITCH_CLI
 Les builds récents de ffmpeg exigent un pilote NVIDIA récent pour NVENC, que des GPU plus anciens ne reçoivent plus. Au démarrage du flux, un court encodage de test vérifie que NVENC s'ouvre vraiment ; sinon la diffusion part en x264 et l'interface le signale.
 
 ## Diffusion par Windows et par nous-mêmes
-Les encodeurs H.264 (celui de la carte graphique s'il marche, sinon celui de Microsoft) et AAC de Media Foundation remplacent ffmpeg, et `rtmp.rs` parle à Twitch : plus rien à installer. Une image d'essai est encodée avant de choisir la carte graphique, certains pilotes acceptant tout pour échouer ensuite. Si le PC est trop lent, des images sont sautées plutôt que de prendre du retard. ffmpeg reste au choix dans les réglages tant qu'un vrai direct n'a pas validé ce chemin.
+Les encodeurs H.264 (celui de la carte graphique s'il marche, sinon celui de Microsoft) et AAC de Media Foundation remplacent ffmpeg, et `rtmp.rs` parle à Twitch : plus rien à installer. Une image d'essai est encodée avant de choisir la carte graphique, certains pilotes acceptant tout pour échouer ensuite. Si le PC est trop lent, des images sont sautées plutôt que de prendre du retard. NVENC, AMF et Quick Sync sont les encodeurs que les pilotes déclarent à Windows : ils sont listés et choisis par leur nom, sans rien embarquer ; si celui choisi ne marche pas, le meilleur qui marche le remplace, et l'interface montre lequel tourne. Le journal du dernier flux est gardé dans `last-stream.log`, clé masquée. ffmpeg reste au choix dans les réglages tant qu'un vrai direct n'a pas validé ce chemin.
 
 ## Gestes de l'aperçu
 Ceux d'OBS quand ils existent (Ctrl suspend l'aimantation, Alt recadre en tirant un bord, Maj libère les proportions), ceux des logiciels de dessin sinon (Alt en déplaçant copie, Maj garde l'axe, tourne par pas). Chaque geste repart de la source telle qu'elle était au début : rien ne s'accumule. Annuler garde des copies entières des scènes, petites, une par modification terminée.

@@ -23,10 +23,10 @@ use crate::audio::Sink;
 use crate::media::Feed;
 use crate::scene::CaptureDevice;
 
-pub use encode::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder};
+pub use encode::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder, video_encoders};
 pub use hotkeys::{Hotkeys, Pressed};
 pub use screen::monitors;
-pub use sound::names as microphones;
+pub use sound::{apps as playing_apps, microphones, outputs, play};
 pub use webcam::names as webcams;
 pub use window::titles as windows;
 
