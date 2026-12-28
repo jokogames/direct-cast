@@ -4,17 +4,16 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui;
-use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Vec2};
+use egui::{Align, CornerRadius, Layout, Margin, RichText};
 use egui_phosphor::regular as icon;
 
-use super::{Auth, DirectCastApp, device_combo, file_name, needs_client_id, pick_image};
-use crate::config::{Encoder, FPS_CHOICES};
+use super::{Auth, DirectCastApp, needs_client_id, pick_image};
 use crate::lang::t;
 use crate::scene::{Canvas, CaptureDevice, Scene, Source, SourceKind};
-use crate::sync::{lock, read, write};
+use crate::sync::{lock, write};
 use crate::theme::{self, LIVE, MUTED, TEXT, WARN};
 
-fn kind_icon(kind: &SourceKind) -> &'static str {
+pub(super) fn kind_icon(kind: &SourceKind) -> &'static str {
     match kind {
         SourceKind::Text { .. } => icon::TEXT_T,
         SourceKind::Image { .. } => icon::IMAGE,
@@ -32,22 +31,9 @@ fn device_icon(device: &CaptureDevice) -> &'static str {
     }
 }
 
-/// A line of a list, as wide as what is left of the row.
-fn row(ui: &mut egui::Ui, selected: bool, text: RichText) -> egui::Response {
-    let fill = if selected {
-        theme::ACCENT
-    } else {
-        Color32::TRANSPARENT
-    };
-    let button = egui::Button::new(text.color(TEXT))
-        .fill(fill)
-        .truncate()
-        .corner_radius(CornerRadius::same(6));
-    let size = Vec2::new(ui.available_width(), 28.0);
-    ui.allocate_ui_with_layout(size, Layout::top_down_justified(Align::Min), |ui| {
-        ui.add(button)
-    })
-    .inner
+/// The title of a list, with how many rows it has.
+fn count(title: &str, n: usize) -> String {
+    format!("{title} ({n})")
 }
 
 fn clock(secs: u64) -> String {
@@ -168,7 +154,7 @@ impl DirectCastApp {
                     icon::BROADCAST,
                     t("Start the stream", "Démarrer le stream")
                 );
-                if ui.add(theme::main_button(start, theme::ACCENT)).clicked() {
+                if ui.add(theme::main_button(start, theme::accent())).clicked() {
                     if matches!(self.auth, Auth::LoggedIn { .. }) {
                         self.start_stream();
                     } else {
@@ -195,7 +181,7 @@ impl DirectCastApp {
             let frames = s.stats.frames.load(Ordering::Relaxed);
             egui::Frame::new()
                 .fill(LIVE)
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     let live = RichText::new(t("LIVE", "EN DIRECT")).strong();
@@ -239,120 +225,157 @@ impl DirectCastApp {
         let scenes = self.scenes.clone();
         let mut sc = write(&scenes);
         let mut changed = false;
-        theme::card(ui, icon::STACK, t("Scenes", "Scènes"), |ui| {
-            let active = sc.active;
-            for i in 0..sc.scenes.len() {
-                let name = RichText::new(&sc.scenes[i].name);
-                if row(ui, i == active, name).clicked() && i != active {
+        theme::card(
+            ui,
+            icon::STACK,
+            &count(t("Scenes", "Scènes"), sc.scenes.len()),
+            |ui| {
+                let active = sc.active;
+                let clicked = theme::list(ui, |ui| {
+                    let mut clicked = None;
+                    for (i, scene) in sc.scenes.iter().enumerate() {
+                        let row = theme::Row {
+                            index: i,
+                            selected: i == active,
+                            icon: icon::FILM_SLATE,
+                            name: &scene.name,
+                            dim: false,
+                            actions: &[],
+                        };
+                        let row = ui.push_id(i, |ui| theme::row(ui, row)).inner;
+                        clicked = row.map(|_| i).or(clicked);
+                    }
+                    clicked
+                });
+                if let Some(i) = clicked.filter(|i| *i != active) {
                     sc.active = i;
                     self.selected_source = 0;
                     changed = true;
                 }
-            }
-            ui.horizontal(|ui| {
-                if theme::icon_button(ui, true, icon::PLUS, t("New scene", "Nouvelle scène")) {
-                    let name = sc.fresh_name(t("Scene", "Scène"));
-                    sc.scenes.push(Scene::empty(name));
-                    sc.active = sc.scenes.len() - 1;
-                    self.selected_source = 0;
-                    changed = true;
-                }
-                let duplicate = t("Duplicate the scene", "Dupliquer la scène");
-                if theme::icon_button(ui, true, icon::COPY, duplicate) {
-                    let mut copy = sc.active_scene().clone();
-                    copy.name = sc.fresh_name(&format!("{} {}", copy.name, t("copy", "copie")));
-                    let at = sc.active + 1;
-                    sc.scenes.insert(at, copy);
-                    sc.active = at;
-                    changed = true;
-                }
-                let delete = t("Delete the scene", "Supprimer la scène");
-                if theme::icon_button(ui, sc.scenes.len() > 1, icon::TRASH, delete) {
-                    let at = sc.active;
-                    sc.scenes.remove(at);
-                    sc.active = at.min(sc.scenes.len() - 1);
-                    self.selected_source = 0;
-                    changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                let scene = sc.active_scene_mut();
-                changed |= ui
-                    .color_edit_button_srgba_unmultiplied(&mut scene.background)
-                    .on_hover_text(t("Background", "Fond"))
-                    .changed();
-                let name = egui::TextEdit::singleline(&mut scene.name)
-                    .hint_text(t("Name of the scene", "Nom de la scène"))
-                    .desired_width(f32::INFINITY);
-                changed |= ui.add(name).changed();
-            });
-        });
-
-        theme::card(ui, icon::SQUARES_FOUR, "Sources", |ui| {
-            let canvas = sc.canvas;
-            let scene = sc.active_scene_mut();
-            if scene.sources.is_empty() {
-                ui.label(
-                    RichText::new(t(
-                        "This scene is empty: add a source.",
-                        "Cette scène est vide : ajoute une source.",
-                    ))
-                    .color(MUTED),
-                );
-            }
-            // The front one first, as they are seen.
-            for i in (0..scene.sources.len()).rev() {
-                let src = &mut scene.sources[i];
                 ui.horizontal(|ui| {
-                    let (eye, hint) = if src.visible {
-                        (icon::EYE, t("Hide", "Masquer"))
-                    } else {
-                        (icon::EYE_SLASH, t("Show", "Afficher"))
-                    };
-                    if theme::icon_button(ui, true, eye, hint) {
-                        src.visible = !src.visible;
+                    if theme::icon_button(ui, true, icon::PLUS, t("New scene", "Nouvelle scène")) {
+                        let name = sc.fresh_name(t("Scene", "Scène"));
+                        sc.scenes.push(Scene::empty(name));
+                        sc.active = sc.scenes.len() - 1;
+                        self.selected_source = 0;
                         changed = true;
                     }
-                    let mut text = RichText::new(format!("{}  {}", kind_icon(&src.kind), src.name));
-                    if !src.visible {
-                        text = text.strikethrough();
+                    let duplicate = t("Duplicate the scene", "Dupliquer la scène");
+                    if theme::icon_button(ui, true, icon::COPY, duplicate) {
+                        let mut copy = sc.active_scene().clone();
+                        copy.name = sc.fresh_name(&format!("{} {}", copy.name, t("copy", "copie")));
+                        let at = sc.active + 1;
+                        sc.scenes.insert(at, copy);
+                        sc.active = at;
+                        changed = true;
                     }
-                    if row(ui, i == self.selected_source, text).clicked() {
-                        self.selected_source = i;
+                    let (at, last) = (sc.active, sc.scenes.len() - 1);
+                    let up = t("Move up", "Monter");
+                    if theme::icon_button(ui, at > 0, icon::ARROW_UP, up) {
+                        sc.scenes.swap(at, at - 1);
+                        sc.active -= 1;
+                        changed = true;
                     }
-                });
-            }
-            ui.horizontal(|ui| {
-                let add = format!("{}  {}", icon::PLUS, t("Add", "Ajouter"));
-                ui.menu_button(add, |ui| {
-                    if let Some(src) = self.new_source_menu(ui, canvas) {
-                        scene.sources.push(src);
-                        self.selected_source = scene.sources.len() - 1;
+                    let down = t("Move down", "Descendre");
+                    if theme::icon_button(ui, at < last, icon::ARROW_DOWN, down) {
+                        sc.scenes.swap(at, at + 1);
+                        sc.active += 1;
+                        changed = true;
+                    }
+                    let delete = t("Delete the scene", "Supprimer la scène");
+                    if theme::icon_button(ui, sc.scenes.len() > 1, icon::TRASH, delete) {
+                        let at = sc.active;
+                        sc.scenes.remove(at);
+                        sc.active = at.min(sc.scenes.len() - 1);
+                        self.selected_source = 0;
                         changed = true;
                     }
                 });
-                let n = scene.sources.len();
-                let i = self.selected_source;
-                let forward = t("Bring forward", "Vers l'avant");
-                if theme::icon_button(ui, i + 1 < n, icon::ARROW_UP, forward) {
-                    scene.sources.swap(i, i + 1);
-                    self.selected_source += 1;
-                    changed = true;
-                }
-                let backward = t("Send backward", "Vers l'arrière");
-                if theme::icon_button(ui, i > 0 && i < n, icon::ARROW_DOWN, backward) {
-                    scene.sources.swap(i, i - 1);
-                    self.selected_source -= 1;
-                    changed = true;
-                }
-                let delete = t("Delete the source", "Supprimer la source");
-                if theme::icon_button(ui, i < n, icon::TRASH, delete) {
-                    scene.sources.remove(i);
-                    self.selected_source = i.saturating_sub(1);
-                    changed = true;
-                }
-            });
-        });
+            },
+        );
+
+        theme::card(
+            ui,
+            icon::LIST_BULLETS,
+            &count("Sources", sc.active_scene().sources.len()),
+            |ui| {
+                let canvas = sc.canvas;
+                let scene = sc.active_scene_mut();
+                theme::list(ui, |ui| {
+                    if scene.sources.is_empty() {
+                        let empty = t(
+                            "This scene is empty: add a source.",
+                            "Cette scène est vide : ajoute une source.",
+                        );
+                        theme::empty_list(ui, empty);
+                    }
+                    // The front one first, as they are seen.
+                    let n = scene.sources.len();
+                    for (i, src) in scene.sources.iter_mut().enumerate().rev() {
+                        let eye = if src.visible {
+                            (icon::EYE, t("Hide", "Masquer"))
+                        } else {
+                            (icon::EYE_SLASH, t("Show", "Afficher"))
+                        };
+                        let lock = if src.locked {
+                            (icon::LOCK_SIMPLE, t("Unlock", "Déverrouiller"))
+                        } else {
+                            (icon::LOCK_SIMPLE_OPEN, t("Lock", "Verrouiller"))
+                        };
+                        let row = theme::Row {
+                            index: n - 1 - i,
+                            selected: i == self.selected_source,
+                            icon: kind_icon(&src.kind),
+                            name: &src.name,
+                            dim: !src.visible,
+                            actions: &[lock, eye],
+                        };
+                        match ui.push_id(i, |ui| theme::row(ui, row)).inner {
+                            Some(theme::RowClick::Row) => self.selected_source = i,
+                            Some(theme::RowClick::Action(0)) => {
+                                src.locked = !src.locked;
+                                changed = true;
+                            }
+                            Some(theme::RowClick::Action(_)) => {
+                                src.visible = !src.visible;
+                                changed = true;
+                            }
+                            None => {}
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let add = format!("{}  {}", icon::PLUS, t("Add", "Ajouter"));
+                    ui.menu_button(add, |ui| {
+                        if let Some(src) = self.new_source_menu(ui, canvas) {
+                            scene.sources.push(src);
+                            self.selected_source = scene.sources.len() - 1;
+                            changed = true;
+                        }
+                    });
+                    let n = scene.sources.len();
+                    let i = self.selected_source;
+                    let forward = t("Bring forward", "Vers l'avant");
+                    if theme::icon_button(ui, i + 1 < n, icon::ARROW_UP, forward) {
+                        scene.sources.swap(i, i + 1);
+                        self.selected_source += 1;
+                        changed = true;
+                    }
+                    let backward = t("Send backward", "Vers l'arrière");
+                    if theme::icon_button(ui, i > 0 && i < n, icon::ARROW_DOWN, backward) {
+                        scene.sources.swap(i, i - 1);
+                        self.selected_source -= 1;
+                        changed = true;
+                    }
+                    let delete = t("Delete the source", "Supprimer la source");
+                    if theme::icon_button(ui, i < n, icon::TRASH, delete) {
+                        scene.sources.remove(i);
+                        self.selected_source = i.saturating_sub(1);
+                        changed = true;
+                    }
+                });
+            },
+        );
         if changed {
             sc.revision += 1;
         }
@@ -374,7 +397,10 @@ impl DirectCastApp {
             picked = Some(Source::new("Image", SourceKind::Image { path }, canvas));
         }
         let captures = [
-            CaptureDevice::Screen { region: None },
+            CaptureDevice::Screen {
+                region: None,
+                monitor: String::new(),
+            },
             CaptureDevice::Window {
                 title: String::new(),
             },
@@ -398,254 +424,6 @@ impl DirectCastApp {
             picked = Some(Source::new("Audio", kind, canvas));
         }
         picked
-    }
-
-    fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        let scenes = self.scenes.clone();
-        {
-            let mut sc = write(&scenes);
-            let canvas = sc.canvas;
-            let selected = self.selected_source;
-            let mut changed = false;
-            if let Some(src) = sc.active_scene_mut().sources.get_mut(selected) {
-                let symbol = kind_icon(&src.kind);
-                theme::card(ui, symbol, t("Selected source", "Source choisie"), |ui| {
-                    changed = self.source_properties(ui, src, canvas);
-                });
-            }
-            if changed {
-                sc.revision += 1;
-            }
-        }
-        theme::card(ui, icon::GEAR, t("Streaming", "Diffusion"), |ui| {
-            let idle = self.stream.is_none() && !self.stream_starting;
-            ui.add_enabled_ui(idle, |ui| self.output_settings(ui));
-        });
-    }
-
-    fn output_settings(&mut self, ui: &mut egui::Ui) {
-        let mut save = false;
-        let current = read(&self.scenes).canvas;
-        let mut canvas = current;
-        egui::Grid::new("output").num_columns(2).show(ui, |ui| {
-            let label = ui.label(t("Resolution", "Résolution"));
-            egui::ComboBox::from_id_salt("resolution")
-                .selected_text(canvas.label())
-                .show_ui(ui, |ui| {
-                    for c in Canvas::PRESETS {
-                        ui.selectable_value(&mut canvas, c, c.label());
-                    }
-                })
-                .response
-                .labelled_by(label.id);
-            ui.end_row();
-            ui.label(t("Frame rate", "Images par seconde"));
-            ui.horizontal(|ui| {
-                for f in FPS_CHOICES {
-                    save |= ui
-                        .selectable_value(&mut self.config.fps, f, f.to_string())
-                        .changed();
-                }
-            });
-            ui.end_row();
-            let label = ui.label(t("Encoder", "Encodeur"));
-            egui::ComboBox::from_id_salt("encoder")
-                .selected_text(self.config.encoder.label())
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for e in [Encoder::Nvenc, Encoder::X264] {
-                        save |= ui
-                            .selectable_value(&mut self.config.encoder, e, e.label())
-                            .changed();
-                    }
-                })
-                .response
-                .labelled_by(label.id);
-            ui.end_row();
-        });
-        if canvas != current {
-            write(&self.scenes).set_canvas(canvas);
-        }
-        let label = ui.label(t("Video bitrate", "Débit vidéo"));
-        let bitrate = egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=8000);
-        let r = ui
-            .add(bitrate.step_by(100.0).suffix(" kb/s"))
-            .labelled_by(label.id);
-        save |= r.drag_stopped() || (r.changed() && !r.dragged());
-        if save {
-            self.save_config();
-        }
-    }
-
-    fn source_properties(&mut self, ui: &mut egui::Ui, src: &mut Source, canvas: Canvas) -> bool {
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            let label = ui.label(t("Name", "Nom"));
-            let name = ui.text_edit_singleline(&mut src.name);
-            changed |= name.labelled_by(label.id).changed();
-        });
-        match &mut src.kind {
-            SourceKind::Text { text, size, color } => {
-                let label = ui.label(t("Text", "Texte"));
-                let field = ui.text_edit_singleline(text);
-                changed |= field.labelled_by(label.id).changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(size, 12.0..=canvas.height as f32 * 0.6)
-                            .text(t("Size", "Taille")),
-                    )
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label(t("Color", "Couleur"));
-                    changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
-                });
-            }
-            SourceKind::Image { path } => {
-                ui.label(if path.is_empty() {
-                    t("No file", "Aucun fichier").to_owned()
-                } else {
-                    file_name(path)
-                })
-                .on_hover_text(path.as_str());
-                ui.horizontal(|ui| {
-                    if ui.button(t("Choose…", "Choisir…")).clicked()
-                        && let Some(p) = pick_image()
-                    {
-                        *path = p;
-                        changed = true;
-                    }
-                    if ui.button(t("Reload", "Recharger")).clicked() {
-                        self.media.reload_image(path);
-                        changed = true;
-                    }
-                });
-                if let Some(e) = self.media.image_error(path) {
-                    ui.colored_label(WARN, e);
-                }
-            }
-            SourceKind::Capture { device } => {
-                changed |= self.capture_properties(ui, device);
-                if let Some(e) = self.media.capture_error(device) {
-                    ui.colored_label(WARN, e);
-                    if ui
-                        .button(t("Restart the capture", "Relancer la capture"))
-                        .clicked()
-                    {
-                        self.media.restart_capture(device);
-                    }
-                }
-            }
-            SourceKind::Audio { device, volume } => {
-                changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
-                changed |= ui
-                    .add(egui::Slider::new(volume, 0.0..=2.0).text("Volume"))
-                    .changed();
-                ui.small(
-                    t("Mixed into the stream when it starts, if it is visible in the active scene.", "Mixée dans le stream à son démarrage, si elle est visible dans la scène active."),
-                );
-                if ui
-                    .small_button(t("Refresh the list", "Actualiser la liste"))
-                    .clicked()
-                {
-                    self.refresh_devices();
-                }
-                return changed;
-            }
-        }
-        if src.kind.is_raster() {
-            let (w, h) = (canvas.width as f32, canvas.height as f32);
-            changed |= ui
-                .add(egui::Slider::new(&mut src.width, 16.0..=w * 2.0).text(t("Width", "Largeur")))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut src.height, 16.0..=h * 2.0).text(t("Height", "Hauteur")),
-                )
-                .changed();
-            if ui.button(t("Full frame", "Plein cadre")).clicked() {
-                (src.x, src.y, src.width, src.height) = (w / 2.0, h / 2.0, w, h);
-                changed = true;
-            }
-        }
-        changed |= ui
-            .add(egui::Slider::new(&mut src.x, 0.0..=canvas.width as f32).text("X"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut src.y, 0.0..=canvas.height as f32).text("Y"))
-            .changed();
-        ui.small(t(
-            "Tip: drag the source in the preview.",
-            "Astuce : fais glisser la source dans l'aperçu.",
-        ));
-        changed
-    }
-
-    fn capture_properties(&mut self, ui: &mut egui::Ui, device: &mut CaptureDevice) -> bool {
-        let mut changed = false;
-        match device {
-            CaptureDevice::Screen { region } => {
-                let mut zone = region.is_some();
-                if ui
-                    .checkbox(&mut zone, t("Only an area", "Seulement une zone"))
-                    .changed()
-                {
-                    *region = zone.then_some([0, 0, 1280, 720]);
-                    changed = true;
-                }
-                if let Some(r) = region {
-                    ui.horizontal(|ui| {
-                        for (label, v, min) in [("x", 0, i32::MIN), ("y", 1, i32::MIN)] {
-                            ui.label(label);
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut r[v]).range(min..=16384))
-                                .changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for (label, v) in [("l", 2), ("h", 3)] {
-                            ui.label(label);
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut r[v]).range(16..=16384))
-                                .changed();
-                        }
-                    });
-                }
-            }
-            CaptureDevice::Window { title } => {
-                let label = ui.label(t("Exact window title", "Titre exact de la fenêtre"));
-                // Applied when the field is left, so ffmpeg is not restarted at every key.
-                let id = ui.make_persistent_id("window-title");
-                let mut buf = ui
-                    .data_mut(|d| d.get_temp::<String>(id))
-                    .unwrap_or_else(|| title.clone());
-                let r = ui.text_edit_singleline(&mut buf).labelled_by(label.id);
-                if r.lost_focus() && buf != *title {
-                    *title = buf.clone();
-                    changed = true;
-                }
-                if r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(id, buf));
-                } else {
-                    ui.data_mut(|d| d.remove::<String>(id));
-                }
-            }
-            CaptureDevice::Webcam { name } => {
-                changed |= device_combo(ui, t("Camera", "Caméra"), name, &self.devices.video);
-                if ui
-                    .small_button(t("Refresh the list", "Actualiser la liste"))
-                    .clicked()
-                {
-                    self.refresh_devices();
-                }
-            }
-            CaptureDevice::TestPattern => {
-                ui.small(t(
-                    "A moving picture made by ffmpeg, to try things out.",
-                    "Une image animée produite par ffmpeg, pour essayer.",
-                ));
-            }
-        }
-        changed
     }
 
     fn login_window(&mut self, ctx: &egui::Context) {
@@ -723,7 +501,7 @@ impl DirectCastApp {
                     let ok = !self.client_id_input.trim().is_empty();
                     ui.horizontal(|ui| {
                         let login = t("Log in with Twitch", "Se connecter avec Twitch");
-                        let login = egui::Button::new(login).fill(theme::ACCENT);
+                        let login = egui::Button::new(login).fill(theme::accent());
                         start = ui.add_enabled(ok, login).clicked();
                         close = ui.button(t("Later", "Plus tard")).clicked();
                     });

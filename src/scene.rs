@@ -1,13 +1,14 @@
-//! Scene model and compositor.
-//!
-//! The compositor is CPU-based and kept behind `Renderer::render` so it can be swapped for a
-//! GPU one without touching callers. Raster sources (images, captures) get their pixels from a
-//! `FrameSource`, so the compositor never deals with files or processes itself.
+//! Scene model. The compositor is in `draw`, CPU-based and kept behind `Renderer::render` so it can
+//! be swapped for a GPU one without touching callers. Raster sources (images, captures) get their
+//! pixels from a `FrameSource`, so it never deals with files or devices itself.
+
+mod draw;
 
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use serde::{Deserialize, Serialize};
+
+pub use draw::{Renderer, fit_in_box, place};
 
 /// Output size of the composed picture, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,13 +61,18 @@ pub struct Frame {
 /// filming the same thing use one capture.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CaptureDevice {
-    /// The whole desktop, or a region of it: x, y, width, height in screen pixels.
-    Screen { region: Option<[i32; 4]> },
-    /// A window, by its exact title.
+    /// A screen, or a region of it: x, y, width, height in its pixels.
+    Screen {
+        region: Option<[i32; 4]>,
+        /// The name Windows gives the screen; empty for the main one.
+        #[serde(default)]
+        monitor: String,
+    },
+    /// A window, by its title.
     Window { title: String },
-    /// A camera, by the name ffmpeg lists.
+    /// A camera, by its name.
     Webcam { name: String },
-    /// A moving test picture, made by ffmpeg.
+    /// A moving test picture.
     TestPattern,
 }
 
@@ -85,7 +91,9 @@ impl CaptureDevice {
         match self {
             CaptureDevice::Window { title } => !title.trim().is_empty(),
             CaptureDevice::Webcam { name } => !name.trim().is_empty(),
-            CaptureDevice::Screen { region: Some(r) } => r[2] > 0 && r[3] > 0,
+            CaptureDevice::Screen {
+                region: Some(r), ..
+            } => r[2] > 0 && r[3] > 0,
             _ => true,
         }
     }
@@ -97,6 +105,8 @@ pub enum SourceKind {
         text: String,
         size: f32,
         color: [u8; 4],
+        #[serde(default)]
+        style: TextStyle,
     },
     Image {
         path: String,
@@ -117,6 +127,84 @@ impl SourceKind {
     }
 }
 
+/// How a text is laid out and made to stand out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyle {
+    pub align: Align,
+    /// Thickness of the outline, in canvas pixels; none at zero.
+    pub outline: f32,
+    pub outline_color: [u8; 4],
+    pub shadow: bool,
+    /// The color of a box behind the text.
+    pub boxed: Option<[u8; 4]>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            align: Align::Center,
+            outline: 0.0,
+            outline_color: [0, 0, 0, 255],
+            shadow: false,
+            boxed: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// How a picture goes in its box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fit {
+    /// Whole, with its proportions.
+    #[default]
+    Contain,
+    /// Filling the box with its proportions, the rest cut.
+    Cover,
+    /// Filling the box, out of shape if needed.
+    Stretch,
+}
+
+/// What can be done to the picture of any source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// From 0 (invisible) to 1.
+    pub opacity: f32,
+    /// Clockwise, in degrees.
+    pub rotation: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Parts cut off: left, top, right, bottom, from 0 to 1.
+    pub crop: [f32; 4],
+    pub fit: Fit,
+    /// Thickness of the border, in canvas pixels; none at zero.
+    pub border: f32,
+    pub border_color: [u8; 4],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            crop: [0.0; 4],
+            fit: Fit::Contain,
+            border: 0.0,
+            border_color: [255, 255, 255, 255],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub name: String,
@@ -129,6 +217,11 @@ pub struct Source {
     pub width: f32,
     #[serde(default)]
     pub height: f32,
+    #[serde(default)]
+    pub look: Look,
+    /// Cannot be moved by dragging it in the preview.
+    #[serde(default)]
+    pub locked: bool,
     pub kind: SourceKind,
 }
 
@@ -142,6 +235,8 @@ impl Source {
             y: canvas.height as f32 / 2.0,
             width: canvas.width as f32,
             height: canvas.height as f32,
+            look: Look::default(),
+            locked: false,
             kind,
         }
     }
@@ -153,6 +248,7 @@ impl Source {
                 text: text.into(),
                 size: canvas.height as f32 * 0.2,
                 color: [255, 255, 255, 255],
+                style: TextStyle::default(),
             },
             canvas,
         )
@@ -163,6 +259,12 @@ impl Source {
 pub struct Scene {
     pub name: String,
     pub background: [u8; 4],
+    /// With it, the background goes from `background` at the top to this at the bottom.
+    #[serde(default)]
+    pub background_bottom: Option<[u8; 4]>,
+    /// A picture filling the background; none when empty.
+    #[serde(default)]
+    pub background_image: String,
     pub sources: Vec<Source>,
 }
 
@@ -171,6 +273,8 @@ impl Scene {
         Self {
             name: name.into(),
             background: [16, 16, 24, 255],
+            background_bottom: None,
+            background_image: String::new(),
             sources: Vec::new(),
         }
     }
@@ -290,8 +394,10 @@ impl SceneCollection {
             src.y *= sy;
             src.width *= sx;
             src.height *= sy;
-            if let SourceKind::Text { size, .. } = &mut src.kind {
+            src.look.border *= sy;
+            if let SourceKind::Text { size, style, .. } = &mut src.kind {
                 *size *= sy;
+                style.outline *= sy;
             }
         }
         self.canvas = canvas;
@@ -303,184 +409,6 @@ impl SceneCollection {
 pub trait FrameSource {
     fn image(&self, path: &str) -> Option<Arc<Frame>>;
     fn capture(&self, device: &CaptureDevice) -> Option<Arc<Frame>>;
-}
-
-/// The largest rectangle of `frame`'s proportions fitting in the box centered on (cx, cy):
-/// x0, y0, width, height in canvas pixels.
-pub fn fit_in_box(frame_w: u32, frame_h: u32, cx: f32, cy: f32, w: f32, h: f32) -> [f32; 4] {
-    if frame_w == 0 || frame_h == 0 || w <= 0.0 || h <= 0.0 {
-        return [cx, cy, 0.0, 0.0];
-    }
-    let ratio = frame_w as f32 / frame_h as f32;
-    let (fw, fh) = if w / h > ratio {
-        (h * ratio, h)
-    } else {
-        (w, w / ratio)
-    };
-    [cx - fw / 2.0, cy - fh / 2.0, fw, fh]
-}
-
-pub struct Renderer {
-    font: FontVec,
-}
-
-impl Renderer {
-    pub fn new() -> anyhow::Result<Self> {
-        let candidates = [
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ];
-        candidates
-            .into_iter()
-            .filter_map(|path| std::fs::read(path).ok())
-            .find_map(|bytes| FontVec::try_from_vec(bytes).ok())
-            .map(|font| Self { font })
-            .ok_or_else(|| anyhow::anyhow!("aucune police système trouvée (Segoe UI / Arial)"))
-    }
-
-    /// Composes `scene` into `buf` as RGBA, the size of `canvas`.
-    pub fn render(
-        &self,
-        scene: &Scene,
-        canvas: Canvas,
-        frames: &dyn FrameSource,
-        buf: &mut Vec<u8>,
-    ) {
-        buf.resize(canvas.bytes(), 0);
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&scene.background);
-        }
-        for src in scene.sources.iter().filter(|s| s.visible) {
-            match &src.kind {
-                SourceKind::Text { text, size, color } => {
-                    self.draw_text(buf, canvas, text, *size, *color, src.x, src.y)
-                }
-                SourceKind::Image { path } => {
-                    if let Some(f) = frames.image(path) {
-                        blit(buf, canvas, &f, src);
-                    }
-                }
-                SourceKind::Capture { device } => {
-                    if let Some(f) = frames.capture(device) {
-                        blit(buf, canvas, &f, src);
-                    }
-                }
-                SourceKind::Audio { .. } => {}
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text(
-        &self,
-        buf: &mut [u8],
-        canvas: Canvas,
-        text: &str,
-        size: f32,
-        color: [u8; 4],
-        cx: f32,
-        cy: f32,
-    ) {
-        let (cw, ch) = (canvas.width as i32, canvas.height as i32);
-        let scale = PxScale::from(size.max(1.0));
-        let font = self.font.as_scaled(scale);
-
-        let mut glyphs = Vec::new();
-        let mut caret = 0.0f32;
-        let mut prev = None;
-        for c in text.chars() {
-            let id = font.glyph_id(c);
-            if let Some(p) = prev {
-                caret += font.kern(p, id);
-            }
-            glyphs.push(id.with_scale_and_position(scale, point(caret, 0.0)));
-            caret += font.h_advance(id);
-            prev = Some(id);
-        }
-        let ox = cx - caret / 2.0;
-        let oy = cy - (font.ascent() - font.descent()) / 2.0 + font.ascent();
-
-        for mut g in glyphs {
-            g.position.x += ox;
-            g.position.y += oy;
-            let Some(outline) = font.outline_glyph(g) else {
-                continue;
-            };
-            let b = outline.px_bounds();
-            outline.draw(|gx, gy, cov| {
-                let x = b.min.x as i32 + gx as i32;
-                let y = b.min.y as i32 + gy as i32;
-                if x < 0 || y < 0 || x >= cw || y >= ch {
-                    return;
-                }
-                let a = cov.clamp(0.0, 1.0) * f32::from(color[3]) / 255.0;
-                let i = ((y * cw + x) * 4) as usize;
-                blend(&mut buf[i..i + 4], color, a);
-            });
-        }
-    }
-}
-
-fn blend(dst: &mut [u8], src: [u8; 4], a: f32) {
-    for c in 0..3 {
-        let d = f32::from(dst[c]);
-        dst[c] = (d + (f32::from(src[c]) - d) * a).round() as u8;
-    }
-    dst[3] = 255;
-}
-
-/// Draws `frame` fitted into the source's box, nearest-neighbour, alpha-blended.
-fn blit(buf: &mut [u8], canvas: Canvas, frame: &Frame, src: &Source) {
-    if frame.rgba.len() < frame.width as usize * frame.height as usize * 4 {
-        return;
-    }
-    let [x0, y0, w, h] = fit_in_box(
-        frame.width,
-        frame.height,
-        src.x,
-        src.y,
-        src.width,
-        src.height,
-    );
-    if w < 1.0 || h < 1.0 {
-        return;
-    }
-    let (cw, ch) = (canvas.width as i32, canvas.height as i32);
-    let left = (x0.round() as i32).max(0);
-    let top = (y0.round() as i32).max(0);
-    let right = ((x0 + w).round() as i32).min(cw);
-    let bottom = ((y0 + h).round() as i32).min(ch);
-    if left >= right || top >= bottom {
-        return;
-    }
-    let sx = frame.width as f32 / w;
-    let sy = frame.height as f32 / h;
-    let cols: Vec<usize> = (left..right)
-        .map(|x| (((x as f32 + 0.5 - x0) * sx) as usize).min(frame.width as usize - 1))
-        .collect();
-    for y in top..bottom {
-        let fy = (((y as f32 + 0.5 - y0) * sy) as usize).min(frame.height as usize - 1);
-        let row = fy * frame.width as usize * 4;
-        let out = (y * cw + left) as usize * 4;
-        for (k, &fx) in cols.iter().enumerate() {
-            let s = row + fx * 4;
-            let px = [
-                frame.rgba[s],
-                frame.rgba[s + 1],
-                frame.rgba[s + 2],
-                frame.rgba[s + 3],
-            ];
-            let d = out + k * 4;
-            match px[3] {
-                0 => {}
-                255 => buf[d..d + 4].copy_from_slice(&px),
-                a => blend(&mut buf[d..d + 4], px, f32::from(a) / 255.0),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -745,6 +673,7 @@ mod tests {
             "Écran",
             SourceKind::Capture {
                 device: CaptureDevice::Screen {
+                    monitor: String::new(),
                     region: Some([0, 0, 800, 600]),
                 },
             },
@@ -789,5 +718,115 @@ mod tests {
             fit_in_box(16, 9, 0.0, 0.0, 160.0, 900.0),
             [-80.0, -45.0, 160.0, 90.0]
         );
+    }
+
+    fn one_image(change: impl FnOnce(&mut Source), frame: Arc<Frame>) -> Vec<u8> {
+        let mut sc = SceneCollection::with_test_scene();
+        let mut img = Source::new("I", SourceKind::Image { path: "a".into() }, sc.canvas);
+        (img.x, img.y, img.width, img.height) = (300.0, 300.0, 200.0, 100.0);
+        change(&mut img);
+        sc.scenes[0].sources = vec![img];
+        render_with(&sc, &Frames(HashMap::from([("a".into(), frame)])))
+    }
+
+    /// Red on the left, blue on the right, 20 by 10.
+    fn halves() -> Arc<Frame> {
+        let row = [[255, 0, 0, 255].repeat(10), [0, 0, 255, 255].repeat(10)].concat();
+        Arc::new(Frame {
+            width: 20,
+            height: 10,
+            rgba: row.repeat(10),
+        })
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn a_flipped_picture_swaps_its_sides() {
+        let buf = one_image(|_| {}, halves());
+        assert_eq!((px(&buf, 210, 300), px(&buf, 390, 300)), (RED, BLUE));
+        let buf = one_image(|s| s.look.flip_h = true, halves());
+        assert_eq!((px(&buf, 210, 300), px(&buf, 390, 300)), (BLUE, RED));
+    }
+
+    #[test]
+    fn a_quarter_turn_puts_the_left_side_on_top() {
+        let buf = one_image(|s| s.look.rotation = 90.0, halves());
+        assert_eq!((px(&buf, 300, 210), px(&buf, 300, 390)), (RED, BLUE));
+        assert_eq!(px(&buf, 210, 300), BG);
+    }
+
+    #[test]
+    fn cropping_leaves_a_side_out() {
+        // Only the blue half is left, 10 by 10: 100 by 100 in the box.
+        let buf = one_image(|s| s.look.crop = [0.5, 0.0, 0.0, 0.0], halves());
+        assert_eq!((px(&buf, 260, 300), px(&buf, 340, 300)), (BLUE, BLUE));
+        assert_eq!(px(&buf, 240, 300), BG);
+    }
+
+    #[test]
+    fn cover_and_stretch_fill_the_box() {
+        let square = solid(10, 10, RED);
+        for (fit, corner) in [(Fit::Contain, BG), (Fit::Cover, RED), (Fit::Stretch, RED)] {
+            let buf = one_image(|s| s.look.fit = fit, square.clone());
+            assert_eq!(px(&buf, 205, 255), corner, "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn opacity_and_border_are_drawn() {
+        let buf = one_image(|s| s.look.opacity = 0.5, halves());
+        assert_eq!(px(&buf, 210, 300), [136, 8, 12, 255]);
+        let buf = one_image(|s| s.look.border = 4.0, halves());
+        assert_eq!(px(&buf, 201, 300), [255, 255, 255, 255]);
+        assert_eq!(px(&buf, 210, 300), RED);
+    }
+
+    #[test]
+    fn a_boxed_outlined_text_is_drawn_on_two_lines() {
+        let mut sc = SceneCollection::with_test_scene();
+        if let SourceKind::Text { text, style, .. } = &mut sc.scenes[0].sources[0].kind {
+            *text = "Un\nDeux".into();
+            style.boxed = Some([0, 80, 0, 255]);
+            style.outline = 3.0;
+            style.shadow = true;
+        }
+        let buf = render(&sc);
+        let count = |color: [u8; 4]| {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == color)
+                .count()
+        };
+        assert!(count([0, 80, 0, 255]) > 10_000);
+        assert!(count([0, 0, 0, 255]) > 500);
+        assert!(count([255, 255, 255, 255]) > 1000);
+    }
+
+    #[test]
+    fn a_background_can_go_from_one_color_to_another() {
+        let mut sc = SceneCollection::with_test_scene();
+        sc.scenes[0].sources.clear();
+        sc.scenes[0].background = [0, 0, 0, 255];
+        sc.scenes[0].background_bottom = Some([200, 100, 0, 255]);
+        let buf = render(&sc);
+        assert_eq!(px(&buf, 5, 0), [0, 0, 0, 255]);
+        assert_eq!(px(&buf, 5, H - 1), [200, 100, 0, 255]);
+        sc.scenes[0].background_image = "a".into();
+        let frames = Frames(HashMap::from([("a".into(), solid(3, 3, RED))]));
+        assert_eq!(px(&render_with(&sc, &frames), 0, 0), RED);
+    }
+
+    #[test]
+    fn scenes_saved_before_the_looks_are_still_read() {
+        let old = r#"{"scenes":[{"name":"A","background":[1,2,3,255],"sources":[
+            {"name":"T","visible":true,"x":1.0,"y":2.0,"kind":{"Text":{"text":"a","size":20.0,"color":[1,2,3,4]}}},
+            {"name":"S","visible":true,"x":1.0,"y":2.0,"kind":{"Capture":{"device":{"Screen":{"region":null}}}}}
+        ]}],"active":0,"canvas":{"width":1280,"height":720}}"#;
+        let sc: SceneCollection = serde_json::from_str(old).unwrap();
+        assert_eq!(sc.scenes[0].sources[0].look, Look::default());
+        assert_eq!(sc.scenes[0].sources.len(), 2);
     }
 }

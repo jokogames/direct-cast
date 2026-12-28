@@ -4,6 +4,8 @@ mod app;
 mod config;
 mod lang;
 mod media;
+#[cfg(windows)]
+mod native;
 mod scene;
 mod stream;
 mod sync;

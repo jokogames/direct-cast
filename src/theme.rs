@@ -1,30 +1,103 @@
-//! The look: a dark theme in the colors of the logo (raspberry, cream, near-black), the icon
-//! font, and the few widgets the panels share.
+//! The look: a dark slate theme with an accent color the user picks, the icon font, and the few
+//! widgets the panels share.
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use eframe::egui;
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Stroke, StrokeKind, Vec2,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::lang::t;
+
+/// The colors offered for what is selected and for the main button. Cream text reads well on all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accent {
+    #[default]
+    Blue,
+    Teal,
+    Green,
+    Orange,
+    Violet,
+    Raspberry,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [
+        Accent::Blue,
+        Accent::Teal,
+        Accent::Green,
+        Accent::Orange,
+        Accent::Violet,
+        Accent::Raspberry,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Blue => t("Blue", "Bleu"),
+            Accent::Teal => t("Teal", "Turquoise"),
+            Accent::Green => t("Green", "Vert"),
+            Accent::Orange => "Orange",
+            Accent::Violet => t("Violet", "Violet"),
+            Accent::Raspberry => t("Raspberry", "Framboise"),
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Accent::Blue => Color32::from_rgb(37, 99, 205),
+            Accent::Teal => Color32::from_rgb(15, 118, 125),
+            Accent::Green => Color32::from_rgb(28, 122, 66),
+            Accent::Orange => Color32::from_rgb(186, 74, 14),
+            Accent::Violet => Color32::from_rgb(112, 72, 200),
+            Accent::Raspberry => LOGO,
+        }
+    }
+}
+
+static ACCENT: AtomicU8 = AtomicU8::new(0);
+
+/// The accent in use.
+pub fn accent() -> Color32 {
+    let i = usize::from(ACCENT.load(Ordering::Relaxed));
+    Accent::ALL[i.min(Accent::ALL.len() - 1)].color()
+}
+
+/// The accent, lighter: outlines, and icons on the dark panels.
+pub fn accent_light() -> Color32 {
+    accent().lerp_to_gamma(Color32::WHITE, 0.4)
+}
+
+pub fn set_accent(ctx: &egui::Context, accent: Accent) {
+    let i = Accent::ALL.iter().position(|a| *a == accent).unwrap_or(0);
+    ACCENT.store(i as u8, Ordering::Relaxed);
+    ctx.all_styles_mut(style);
+}
 
 /// Raspberry, the logo's background.
-pub const ACCENT: Color32 = Color32::from_rgb(177, 58, 108);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(200, 74, 126);
-/// The accent, light enough to be read as text on the dark panels.
-pub const ACCENT_TEXT: Color32 = Color32::from_rgb(240, 138, 180);
-/// Cream, the logo's waves.
-pub const TEXT: Color32 = Color32::from_rgb(244, 241, 234);
-pub const MUTED: Color32 = Color32::from_rgb(166, 162, 155);
-pub const LIVE: Color32 = Color32::from_rgb(235, 64, 52);
+const LOGO: Color32 = Color32::from_rgb(177, 58, 108);
+pub const TEXT: Color32 = Color32::from_rgb(236, 239, 244);
+pub const MUTED: Color32 = Color32::from_rgb(154, 163, 176);
+pub const LIVE: Color32 = Color32::from_rgb(208, 48, 40);
 pub const WARN: Color32 = Color32::from_rgb(244, 162, 89);
 
 /// Behind the preview.
-pub const STAGE: Color32 = Color32::from_rgb(14, 14, 17);
+pub const STAGE: Color32 = Color32::from_rgb(12, 15, 20);
 /// Bars and side panels.
-pub const PANEL: Color32 = Color32::from_rgb(23, 24, 27);
+pub const PANEL: Color32 = Color32::from_rgb(24, 29, 37);
 /// Cards on the panels.
-pub const CARD: Color32 = Color32::from_rgb(32, 33, 38);
-const FIELD: Color32 = Color32::from_rgb(17, 18, 21);
-const CONTROL: Color32 = Color32::from_rgb(46, 47, 54);
-const CONTROL_HOVER: Color32 = Color32::from_rgb(60, 61, 70);
-const LINE: Color32 = Color32::from_rgb(50, 51, 58);
+pub const CARD: Color32 = Color32::from_rgb(33, 39, 49);
+/// Text fields and lists, sunk in the cards.
+const FIELD: Color32 = Color32::from_rgb(16, 20, 26);
+/// Every other row of a list.
+const STRIPE: Color32 = Color32::from_rgb(22, 27, 35);
+const CONTROL: Color32 = Color32::from_rgb(49, 58, 72);
+const CONTROL_HOVER: Color32 = Color32::from_rgb(63, 74, 91);
+const LINE: Color32 = Color32::from_rgb(58, 68, 84);
+
+/// Barely rounded corners, the same everywhere.
+const RADIUS: CornerRadius = CornerRadius::same(2);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -57,7 +130,6 @@ fn style(style: &mut egui::Style) {
     s.menu_margin = Margin::same(8);
     s.window_margin = Margin::same(16);
 
-    let radius = CornerRadius::same(6);
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();
     v.override_text_color = None;
@@ -65,30 +137,30 @@ fn style(style: &mut egui::Style) {
     v.panel_fill = PANEL;
     v.window_fill = CARD;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = RADIUS;
+    v.menu_corner_radius = RADIUS;
     v.extreme_bg_color = FIELD;
     v.faint_bg_color = CARD;
-    v.hyperlink_color = ACCENT_TEXT;
+    v.hyperlink_color = accent_light();
     v.warn_fg_color = WARN;
     v.error_fg_color = LIVE;
-    v.selection.bg_fill = ACCENT;
+    v.selection.bg_fill = accent();
     v.selection.stroke = Stroke::new(1.0, TEXT);
     v.slider_trailing_fill = true;
 
     let w = &mut v.widgets;
     for (state, fill, line) in [
         (&mut w.noninteractive, CARD, LINE),
-        (&mut w.inactive, CONTROL, Color32::TRANSPARENT),
-        (&mut w.hovered, CONTROL_HOVER, ACCENT),
-        (&mut w.active, ACCENT, ACCENT_HOVER),
-        (&mut w.open, CONTROL_HOVER, ACCENT),
+        (&mut w.inactive, CONTROL, LINE),
+        (&mut w.hovered, CONTROL_HOVER, accent_light()),
+        (&mut w.active, accent(), accent_light()),
+        (&mut w.open, CONTROL_HOVER, accent_light()),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::new(1.0, line);
         state.fg_stroke = Stroke::new(1.0, TEXT);
-        state.corner_radius = radius;
+        state.corner_radius = RADIUS;
         state.expansion = 0.0;
     }
 }
@@ -109,12 +181,12 @@ pub fn card<R>(
 ) -> R {
     let out = egui::Frame::new()
         .fill(CARD)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(RADIUS)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon).size(16.0).color(ACCENT_TEXT));
+                ui.label(RichText::new(icon).size(16.0).color(accent_light()));
                 ui.label(RichText::new(title).strong().color(TEXT));
             });
             ui.add_space(2.0);
@@ -136,8 +208,120 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str) -> 
 pub fn main_button(text: String, fill: Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).size(16.0).strong().color(TEXT))
         .fill(fill)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(RADIUS)
         .min_size(Vec2::new(230.0, 42.0))
+}
+
+/// A list: sunk in its card, framed, its rows touching each other. `add` draws them with `row`.
+pub fn list<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(FIELD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(RADIUS)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .inner
+}
+
+/// What a list holds when it is empty.
+pub fn empty_list(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.vertical_centered(|ui| ui.label(RichText::new(text).color(MUTED)));
+    ui.add_space(8.0);
+}
+
+/// A row of a list.
+pub struct Row<'a> {
+    pub index: usize,
+    pub selected: bool,
+    pub icon: &'a str,
+    pub name: &'a str,
+    /// Shown dimmed: hidden, or off.
+    pub dim: bool,
+    /// Small buttons at the right end: icon, what a click does.
+    pub actions: &'a [(&'a str, &'a str)],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowClick {
+    Row,
+    Action(usize),
+}
+
+const ROW_HEIGHT: f32 = 30.0;
+
+pub fn row(ui: &mut egui::Ui, row: Row<'_>) -> Option<RowClick> {
+    let size = Vec2::new(ui.available_width(), ROW_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, row.selected, row.name)
+    });
+    let p = ui.painter();
+    let fill = if row.selected {
+        FIELD.lerp_to_gamma(accent(), 0.55)
+    } else if response.hovered() {
+        CONTROL
+    } else if row.index % 2 == 1 {
+        STRIPE
+    } else {
+        FIELD
+    };
+    p.rect_filled(rect, 0.0, fill);
+    if row.index > 0 {
+        p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
+    }
+    if row.selected {
+        let mark = Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height()));
+        p.rect_filled(mark, 0.0, accent_light());
+    }
+    if response.has_focus() {
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, TEXT), StrokeKind::Inside);
+    }
+    let ink = if row.dim { MUTED } else { TEXT };
+    let middle = |x: f32| egui::pos2(x, rect.center().y);
+    let at = middle(rect.left() + 13.0);
+    p.text(
+        at,
+        Align2::LEFT_CENTER,
+        row.icon,
+        FontId::proportional(15.0),
+        ink,
+    );
+
+    let mut clicked = response.clicked().then_some(RowClick::Row);
+    let mut right = rect.right() - 4.0;
+    for (i, (symbol, hint)) in row.actions.iter().enumerate().rev() {
+        let spot = Rect::from_center_size(middle(right - 12.0), Vec2::splat(24.0));
+        right = spot.left() - 2.0;
+        let r = ui
+            .interact(spot, response.id.with(i), egui::Sense::click())
+            .on_hover_text(*hint);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *hint));
+        if r.hovered() {
+            ui.painter().rect_filled(spot, RADIUS, CONTROL_HOVER);
+        }
+        let font = FontId::proportional(15.0);
+        ui.painter()
+            .text(spot.center(), Align2::CENTER_CENTER, *symbol, font, ink);
+        if r.clicked() {
+            clicked = Some(RowClick::Action(i));
+        }
+    }
+
+    let name = Rect::from_x_y_ranges(rect.left() + 36.0..=right, rect.y_range());
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        row.name.to_owned(),
+        FontId::proportional(14.0),
+        ink,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name.width().max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let at = egui::pos2(name.left(), name.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
+    clicked
 }
 
 /// The logo's disc and waves.
@@ -145,7 +329,7 @@ pub fn logo(ui: &mut egui::Ui, side: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
     let p = ui.painter();
     let unit = side / 512.0;
-    p.rect_filled(rect, side * 0.22, ACCENT);
+    p.rect_filled(rect, side * 0.22, LOGO);
     p.circle_filled(rect.center(), 52.0 * unit, TEXT);
     for (radius, color) in [(112.0, TEXT), (180.0, PANEL)] {
         for middle in [0.0_f32, std::f32::consts::PI] {

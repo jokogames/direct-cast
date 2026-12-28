@@ -570,7 +570,7 @@ mod tests {
             ),
         );
         let media = Arc::new(Media::default());
-        media.sync_captures(Some(&ffmpeg), canvas, 30, &sc.wanted_captures());
+        media.sync_captures(canvas, 30, &sc.wanted_captures());
         let out = std::env::temp_dir().join(format!("direct-cast-{}.flv", std::process::id()));
         let settings = StreamSettings {
             ffmpeg,

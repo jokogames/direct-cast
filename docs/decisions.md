@@ -9,8 +9,13 @@ L'encodage (NVENC ou x264) et l'envoi RTMP passent par ffmpeg via stdin, plutôt
 ## Compositeur CPU, pour l'instant
 Une scène de texte se compose sans peine sur le CPU, et avec les sources vidéo aussi : le compositeur copie au plus proche voisin, ligne par ligne, et une scène plein écran en 1080p tient ses 30 i/s. Il reste isolé derrière `Renderer::render` pour passer à un rendu GPU (wgpu) le jour où des filtres, des transitions ou beaucoup de sources l'exigeront.
 
-## Captures par ffmpeg
-Écran et fenêtre (gdigrab) comme webcam (dshow) sont filmés par un ffmpeg chacun, qui écrit des images RGBA brutes sur sa sortie. Pas de code de capture Windows à écrire ni de `unsafe`, et ffmpeg est déjà requis. Contrepartie : la capture de fenêtre demande le titre exact de la fenêtre, et gdigrab ne voit pas les jeux en plein écran exclusif (les filmer en plein écran fenêtré).
+## Captures par Windows, sans ffmpeg
+ffmpeg est en train d'être retiré : il fallait l'installer à part. Les captures sont les premières parties.
+- **Écran** : duplication du bureau (DXGI). Contrairement à Windows Graphics Capture, elle ne dessine pas de bord jaune autour de l'écran sous Windows 10. Elle livre l'image sans le curseur, ajouté ensuite.
+- **Fenêtre** : Windows Graphics Capture, juste même quand une autre fenêtre passe devant. Sous Windows 10, le système entoure la fenêtre filmée d'un bord jaune, absent de l'image.
+- **Webcam** : Media Foundation, qui décode aussi ce que la caméra envoie. Pas de crate de plus, l'encodage s'en servira aussi.
+
+L'`unsafe` que cela demande reste dans `src/native`, derrière des fonctions sûres.
 
 ## Audio mixé par ffmpeg
 Chaque entrée audio visible de la scène active est ouverte par le ffmpeg du flux (dshow), mise à son volume, recalée sur l'horloge (`aresample=async=1`) et mixée (`amix`). Le son du bureau passe par une entrée « Mixage stéréo » quand le pilote l'offre. Les entrées sont fixées au démarrage du flux : changer de scène change l'image, pas le son.

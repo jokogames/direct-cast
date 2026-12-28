@@ -1,23 +1,137 @@
-//! Pixels for raster sources: images read from disk, and captures (screen, window, webcam,
-//! test pattern) each filmed by an ffmpeg process that writes raw RGBA frames to its stdout.
+//! Pixels for raster sources: images read from disk, and captures (screen, window, webcam, test
+//! pattern), each filmed on its own thread.
 //!
-//! Captures are shared by what they film, run for every visible capture source of every scene
-//! (so switching scenes is instant), and always deliver frames the size of the canvas, the
-//! picture letterboxed with transparent bars, so a frame's size is known before it arrives.
+//! Captures are shared by what they film and run for every visible capture source of every scene
+//! (so switching scenes is instant). Their pictures keep their proportions and are never larger
+//! than the canvas.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::scene::{Canvas, CaptureDevice, Frame, FrameSource};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+
+use crate::scene::{Canvas, CaptureDevice, Frame, FrameSource, fit_in_box};
 use crate::stream::hidden;
 use crate::sync::lock;
 
 /// Images are decoded once and kept, scaled down to at most this many pixels a side.
 const IMAGE_MAX_SIDE: u32 = 3840;
+
+/// Where a capture leaves its pictures, and learns when to stop.
+#[derive(Clone)]
+pub struct Feed(Arc<Shared>);
+
+struct Shared {
+    canvas: Canvas,
+    fps: u32,
+    latest: Mutex<Option<Arc<Frame>>>,
+    error: Mutex<Option<String>>,
+    stop: AtomicBool,
+    resizer: Mutex<Resizer>,
+}
+
+impl Feed {
+    pub fn new(canvas: Canvas, fps: u32) -> Self {
+        Self(Arc::new(Shared {
+            canvas,
+            fps: fps.max(1),
+            latest: Mutex::default(),
+            error: Mutex::default(),
+            stop: AtomicBool::new(false),
+            resizer: Mutex::new(Resizer::new()),
+        }))
+    }
+
+    pub fn canvas(&self) -> Canvas {
+        self.0.canvas
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.0.fps
+    }
+
+    /// The time between two pictures.
+    pub fn period(&self) -> Duration {
+        Duration::from_secs(1) / self.0.fps
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.stop.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits, but not past a stop.
+    pub fn pause(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while !self.stopped() {
+            let Some(rest) = end.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            std::thread::sleep(rest.min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Says why there is no picture; the last one is dropped.
+    pub fn fail(&self, why: String) {
+        *lock(&self.0.error) = Some(why);
+        *lock(&self.0.latest) = None;
+    }
+
+    pub fn publish(&self, frame: Frame) {
+        *lock(&self.0.latest) = Some(Arc::new(frame));
+        *lock(&self.0.error) = None;
+    }
+
+    /// Publishes a picture given as BGRA without padding (alpha ignored), scaled down when it is
+    /// larger than the canvas.
+    pub fn publish_bgra(&self, pixels: &[u8], width: u32, height: u32) {
+        let (w, h) = shrunk(width, height, self.0.canvas);
+        let mut rgba = if (w, h) == (width, height) {
+            pixels.to_vec()
+        } else {
+            let Ok(from) = ImageRef::new(width, height, pixels, PixelType::U8x4) else {
+                return;
+            };
+            let mut to = Image::new(w, h, PixelType::U8x4);
+            let options = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                .use_alpha(false);
+            if lock(&self.0.resizer)
+                .resize(&from, &mut to, &options)
+                .is_err()
+            {
+                return;
+            }
+            to.into_vec()
+        };
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [px[2], px[1], px[0], 255];
+        }
+        self.publish(Frame {
+            width: w,
+            height: h,
+            rgba,
+        });
+    }
+}
+
+/// The size of a picture once it fits in the canvas; never enlarged.
+fn shrunk(width: u32, height: u32, canvas: Canvas) -> (u32, u32) {
+    if width <= canvas.width && height <= canvas.height {
+        return (width, height);
+    }
+    let (cw, ch) = (canvas.width as f32, canvas.height as f32);
+    let [_, _, w, h] = fit_in_box(width, height, 0.0, 0.0, cw, ch);
+    ((w.round() as u32).max(1), (h.round() as u32).max(1))
+}
 
 #[derive(Default)]
 pub struct Media {
@@ -27,25 +141,16 @@ pub struct Media {
 
 #[derive(Default)]
 struct Captures {
-    ffmpeg: Option<PathBuf>,
     canvas: Option<(Canvas, u32)>,
     running: HashMap<CaptureDevice, Capture>,
 }
 
-struct Capture {
-    latest: Arc<Mutex<Option<Arc<Frame>>>>,
-    error: Arc<Mutex<Option<String>>>,
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-}
+/// A running capture; its thread ends by itself soon after this is dropped.
+struct Capture(Feed);
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut c) = lock(&self.child).take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.0.stop();
     }
 }
 
@@ -57,13 +162,10 @@ impl Media {
 
     /// Why a capture is not delivering, if it is not.
     pub fn capture_error(&self, device: &CaptureDevice) -> Option<String> {
-        let caps = lock(&self.captures);
-        if caps.ffmpeg.is_none() && device.is_complete() {
-            return Some("ffmpeg introuvable".into());
-        }
-        caps.running
+        lock(&self.captures)
+            .running
             .get(device)
-            .and_then(|c| lock(&c.error).clone())
+            .and_then(|c| lock(&c.0.0.error).clone())
     }
 
     /// Forgets a decoded image, so it is read again (after the file changed).
@@ -79,36 +181,21 @@ impl Media {
     }
 
     /// Starts the captures `wanted` asks for and stops the others; restarts them all when the
-    /// canvas, the frame rate or ffmpeg changed.
-    pub fn sync_captures(
-        &self,
-        ffmpeg: Option<&Path>,
-        canvas: Canvas,
-        fps: u32,
-        wanted: &[CaptureDevice],
-    ) {
+    /// canvas or the frame rate changed.
+    pub fn sync_captures(&self, canvas: Canvas, fps: u32, wanted: &[CaptureDevice]) {
         let mut caps = lock(&self.captures);
-        let ffmpeg = ffmpeg.map(Path::to_path_buf);
-        if caps.ffmpeg != ffmpeg || caps.canvas != Some((canvas, fps)) {
+        if caps.canvas != Some((canvas, fps)) {
             caps.running.clear();
-            caps.ffmpeg = ffmpeg;
             caps.canvas = Some((canvas, fps));
         }
         caps.running.retain(|d, _| wanted.contains(d));
-        let Some(ffmpeg) = caps.ffmpeg.clone() else {
-            return;
-        };
         for device in wanted {
             if !caps.running.contains_key(device) {
-                let capture = start_capture(&ffmpeg, device, canvas, fps);
-                caps.running.insert(device.clone(), capture);
+                let feed = Feed::new(canvas, fps);
+                caps.running.insert(device.clone(), Capture(feed.clone()));
+                start_capture(device.clone(), feed);
             }
         }
-    }
-
-    /// Stops a capture so the next sync starts it again (after an error).
-    pub fn restart_capture(&self, device: &CaptureDevice) {
-        lock(&self.captures).running.remove(device);
     }
 }
 
@@ -121,7 +208,62 @@ impl FrameSource for Media {
         let caps = lock(&self.captures);
         caps.running
             .get(device)
-            .and_then(|c| lock(&c.latest).clone())
+            .and_then(|c| lock(&c.0.0.latest).clone())
+    }
+}
+
+fn start_capture(device: CaptureDevice, feed: Feed) {
+    let on_thread = feed.clone();
+    let spawned = std::thread::Builder::new()
+        .name("capture".into())
+        .spawn(move || match device {
+            CaptureDevice::TestPattern => film_pattern(&on_thread),
+            #[cfg(windows)]
+            device => crate::native::film(&device, &on_thread),
+            #[cfg(not(windows))]
+            _ => on_thread.fail(crate::lang::t("only on Windows", "seulement sous Windows").into()),
+        });
+    if let Err(e) = spawned {
+        feed.fail(e.to_string());
+    }
+}
+
+fn film_pattern(feed: &Feed) {
+    let started = Instant::now();
+    while !feed.stopped() {
+        feed.publish(test_pattern(feed.canvas(), started.elapsed().as_secs_f32()));
+        feed.pause(feed.period());
+    }
+}
+
+/// Color bars, with a light one crossing them every four seconds.
+fn test_pattern(canvas: Canvas, seconds: f32) -> Frame {
+    const BARS: [[u8; 3]; 8] = [
+        [235, 235, 235],
+        [235, 235, 16],
+        [16, 235, 235],
+        [16, 235, 16],
+        [235, 16, 235],
+        [235, 16, 16],
+        [16, 16, 235],
+        [16, 16, 16],
+    ];
+    let (width, height) = (canvas.width as usize, canvas.height as usize);
+    let at = (seconds / 4.0).fract() * width as f32;
+    let row: Vec<u8> = (0..width)
+        .flat_map(|x| {
+            let [r, g, b] = if (x as f32 - at).abs() < width as f32 / 80.0 {
+                [244, 241, 234]
+            } else {
+                BARS[x * BARS.len() / width]
+            };
+            [r, g, b, 255]
+        })
+        .collect();
+    Frame {
+        width: canvas.width,
+        height: canvas.height,
+        rgba: row.repeat(height),
     }
 }
 
@@ -143,221 +285,58 @@ fn decode_image(path: &Path) -> Result<Frame, String> {
     })
 }
 
-/// The ffmpeg input options for a device; `windows` picks the Windows grabbers.
-fn input_args_for(device: &CaptureDevice, fps: u32, windows: bool) -> Result<Vec<String>, String> {
-    let rate = fps.to_string();
-    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    Ok(match (device, windows) {
-        (CaptureDevice::TestPattern, _) => s(&[
-            "-re",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("testsrc2=size=1280x720:rate={fps}"),
-        ]),
-        (CaptureDevice::Screen { region }, true) => {
-            let mut a = s(&["-f", "gdigrab", "-framerate", &rate]);
-            if let Some([x, y, w, h]) = region {
-                a.extend(s(&[
-                    "-offset_x",
-                    &x.to_string(),
-                    "-offset_y",
-                    &y.to_string(),
-                    "-video_size",
-                    &format!("{w}x{h}"),
-                ]));
-            }
-            a.extend(s(&["-i", "desktop"]));
-            a
-        }
-        (CaptureDevice::Screen { region }, false) => {
-            let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-            let mut a = s(&["-f", "x11grab", "-framerate", &rate]);
-            let input = match region {
-                Some([x, y, w, h]) => {
-                    a.extend(s(&["-video_size", &format!("{w}x{h}")]));
-                    format!("{display}+{x},{y}")
-                }
-                None => display,
-            };
-            a.extend(s(&["-i", &input]));
-            a
-        }
-        (CaptureDevice::Window { title }, true) => s(&[
-            "-f",
-            "gdigrab",
-            "-framerate",
-            &rate,
-            "-i",
-            &format!("title={title}"),
-        ]),
-        (CaptureDevice::Window { .. }, false) => {
-            return Err("la capture de fenêtre n'existe que sous Windows".into());
-        }
-        (CaptureDevice::Webcam { name }, true) => s(&[
-            "-f",
-            "dshow",
-            "-rtbufsize",
-            "64M",
-            "-i",
-            &format!("video={name}"),
-        ]),
-        (CaptureDevice::Webcam { name }, false) => s(&["-f", "v4l2", "-i", name]),
-    })
-}
-
-/// The whole command line of a capture: its input, then raw RGBA frames the size of the canvas.
-pub fn capture_args(
-    device: &CaptureDevice,
-    canvas: Canvas,
-    fps: u32,
-    windows: bool,
-) -> Result<Vec<String>, String> {
-    let (w, h) = (canvas.width, canvas.height);
-    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"]
-        .iter()
-        .map(|x| x.to_string())
-        .collect();
-    a.extend(input_args_for(device, fps, windows)?);
-    let filter = format!(
-        "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,format=rgba,\
-         pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
-    );
-    a.extend(
-        [
-            "-an", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgba", "-",
-        ]
-        .iter()
-        .map(|x| x.to_string()),
-    );
-    Ok(a)
-}
-
-fn start_capture(ffmpeg: &Path, device: &CaptureDevice, canvas: Canvas, fps: u32) -> Capture {
-    let capture = Capture {
-        latest: Arc::default(),
-        error: Arc::default(),
-        stop: Arc::default(),
-        child: Arc::default(),
-    };
-    let args = match capture_args(device, canvas, fps, cfg!(windows)) {
-        Ok(a) => a,
-        Err(e) => {
-            *lock(&capture.error) = Some(e);
-            return capture;
-        }
-    };
-    let spawned = hidden(Command::new(ffmpeg).args(&args))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
-            *lock(&capture.error) = Some(format!("lancement de ffmpeg impossible : {e}"));
-            return capture;
-        }
-    };
-    let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        *lock(&capture.error) = Some("ffmpeg sans sortie".into());
-        return capture;
-    };
-    *lock(&capture.child) = Some(child);
-
-    let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
-    {
-        let tail = tail.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let mut t = lock(&tail);
-                if t.len() >= 4 {
-                    t.pop_front();
-                }
-                t.push_back(line);
-            }
-        });
-    }
-    {
-        let latest = capture.latest.clone();
-        let error = capture.error.clone();
-        let stop = capture.stop.clone();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; canvas.bytes()];
-            while !stop.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                *lock(&latest) = Some(Arc::new(Frame {
-                    width: canvas.width,
-                    height: canvas.height,
-                    rgba: buf.clone(),
-                }));
-            }
-            if !stop.load(Ordering::Relaxed) {
-                // Let the stderr reader catch up before quoting it.
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let why = lock(&tail).iter().cloned().collect::<Vec<_>>().join(" ");
-                *lock(&error) = Some(if why.is_empty() {
-                    "la capture s'est arrêtée".into()
-                } else {
-                    format!("la capture s'est arrêtée : {why}")
-                });
-            }
-        });
-    }
-    capture
-}
-
-/// Video and audio inputs ffmpeg can open on this system.
+/// What can be captured on this computer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Devices {
     pub video: Vec<String>,
     pub audio: Vec<String>,
+    /// Screens: name for Windows, name to show.
+    pub monitors: Vec<(String, String)>,
+    /// Titles of the open windows.
+    pub windows: Vec<String>,
 }
 
-/// Asks ffmpeg for the cameras and audio inputs (DirectShow on Windows; elsewhere the V4L2
-/// cameras and the PulseAudio default input).
-pub fn list_devices(ffmpeg: &Path) -> Devices {
-    if cfg!(windows) {
-        let out = hidden(Command::new(ffmpeg).args([
-            "-hide_banner",
-            "-list_devices",
-            "true",
-            "-f",
-            "dshow",
-            "-i",
-            "dummy",
-        ]))
+/// What there is to capture now. Audio inputs still come from ffmpeg (DirectShow).
+pub fn list_devices(ffmpeg: Option<&Path>) -> Devices {
+    #[cfg(windows)]
+    {
+        Devices {
+            video: crate::native::webcams(),
+            audio: ffmpeg.map(dshow_audio).unwrap_or_default(),
+            monitors: crate::native::monitors(),
+            windows: crate::native::windows(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ffmpeg;
+        Devices::default()
+    }
+}
+
+#[cfg(windows)]
+fn dshow_audio(ffmpeg: &Path) -> Vec<String> {
+    let listing = [
+        "-hide_banner",
+        "-list_devices",
+        "true",
+        "-f",
+        "dshow",
+        "-i",
+        "dummy",
+    ];
+    let out = hidden(Command::new(ffmpeg).args(listing))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output();
-        match out {
-            Ok(o) => parse_dshow_devices(&String::from_utf8_lossy(&o.stderr)),
-            Err(_) => Devices::default(),
-        }
-    } else {
-        let mut video: Vec<String> = std::fs::read_dir("/dev")
-            .map(|d| {
-                d.filter_map(Result::ok)
-                    .map(|e| e.path().display().to_string())
-                    .filter(|p| p.starts_with("/dev/video"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        video.sort();
-        Devices {
-            video,
-            audio: vec!["default".into()],
-        }
-    }
+    out.map(|o| parse_dshow_audio(&String::from_utf8_lossy(&o.stderr)))
+        .unwrap_or_default()
 }
 
 /// Reads `ffmpeg -list_devices true -f dshow -i dummy`, in both the old layout (sections headed
 /// "DirectShow video devices") and the new one (a "(video)" or "(audio)" tag on each line).
-pub fn parse_dshow_devices(text: &str) -> Devices {
-    let mut d = Devices::default();
+fn parse_dshow_audio(text: &str) -> Vec<String> {
+    let mut audio: Vec<String> = Vec::new();
     let mut section: Option<bool> = None; // Some(true) video, Some(false) audio
     for line in text.lines() {
         if line.contains("Alternative name") {
@@ -389,81 +368,16 @@ pub fn parse_dshow_devices(text: &str) -> Devices {
         } else {
             section
         };
-        let list = match kind {
-            Some(true) => &mut d.video,
-            Some(false) => &mut d.audio,
-            None => continue,
-        };
-        if !list.contains(&name) {
-            list.push(name);
+        if kind == Some(false) && !audio.contains(&name) {
+            audio.push(name);
         }
     }
-    d
+    audio
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn value_after(args: &[String], flag: &str) -> Option<String> {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1).cloned())
-    }
-
-    #[test]
-    fn captures_end_with_raw_rgba_at_canvas_size() {
-        let a = capture_args(&CaptureDevice::TestPattern, Canvas::HD, 30, true).unwrap();
-        assert_eq!(
-            &a[a.len() - 5..],
-            ["-f", "rawvideo", "-pix_fmt", "rgba", "-"]
-        );
-        let vf = value_after(&a, "-vf").unwrap();
-        assert!(vf.starts_with("fps=30,scale=1280:720:force_original_aspect_ratio=decrease"));
-        assert!(vf.contains("pad=1280:720"));
-    }
-
-    #[test]
-    fn screen_region_uses_gdigrab_offsets_on_windows() {
-        let dev = CaptureDevice::Screen {
-            region: Some([100, 50, 800, 600]),
-        };
-        let a = input_args_for(&dev, 60, true).unwrap();
-        assert_eq!(value_after(&a, "-f").as_deref(), Some("gdigrab"));
-        assert_eq!(value_after(&a, "-offset_x").as_deref(), Some("100"));
-        assert_eq!(value_after(&a, "-video_size").as_deref(), Some("800x600"));
-        assert_eq!(value_after(&a, "-framerate").as_deref(), Some("60"));
-        assert_eq!(a.last().map(String::as_str), Some("desktop"));
-    }
-
-    #[test]
-    fn window_and_webcam_inputs_on_windows() {
-        let w = input_args_for(
-            &CaptureDevice::Window {
-                title: "Bloc-notes".into(),
-            },
-            30,
-            true,
-        )
-        .unwrap();
-        assert_eq!(w.last().map(String::as_str), Some("title=Bloc-notes"));
-        let c = input_args_for(
-            &CaptureDevice::Webcam {
-                name: "HD Webcam".into(),
-            },
-            30,
-            true,
-        )
-        .unwrap();
-        assert_eq!(value_after(&c, "-f").as_deref(), Some("dshow"));
-        assert_eq!(c.last().map(String::as_str), Some("video=HD Webcam"));
-    }
-
-    #[test]
-    fn window_capture_is_refused_off_windows() {
-        let dev = CaptureDevice::Window { title: "x".into() };
-        assert!(input_args_for(&dev, 30, false).is_err());
-    }
 
     #[test]
     fn dshow_listing_new_layout() {
@@ -475,9 +389,8 @@ mod tests {
 [dshow @ 000001]   Alternative name "@device_cm_{33D9A762}\wave_{1}"
 dummy: Immediate exit requested
 "#;
-        let d = parse_dshow_devices(text);
-        assert_eq!(d.video, vec!["Integrated Camera"]);
-        assert_eq!(d.audio, vec!["Microphone (Realtek(R) Audio)"]);
+        let audio = parse_dshow_audio(text);
+        assert_eq!(audio, vec!["Microphone (Realtek(R) Audio)"]);
     }
 
     #[test]
@@ -489,9 +402,8 @@ dummy: Immediate exit requested
 [dshow @ 0x1] DirectShow audio devices
 [dshow @ 0x1]  "Mixage stéréo (Realtek)"
 "#;
-        let d = parse_dshow_devices(text);
-        assert_eq!(d.video, vec!["HD Webcam"]);
-        assert_eq!(d.audio, vec!["Mixage stéréo (Realtek)"]);
+        let audio = parse_dshow_audio(text);
+        assert_eq!(audio, vec!["Mixage stéréo (Realtek)"]);
     }
 
     #[test]
@@ -518,27 +430,93 @@ dummy: Immediate exit requested
     }
 
     #[test]
-    fn test_pattern_capture_delivers_frames_when_ffmpeg_exists() {
-        let Some(ffmpeg) = crate::stream::find_ffmpeg("") else {
-            return;
-        };
+    fn a_test_pattern_is_filmed_until_no_longer_wanted() {
         let m = Media::default();
         let canvas = Canvas {
             width: 320,
             height: 180,
         };
-        m.sync_captures(Some(&ffmpeg), canvas, 30, &[CaptureDevice::TestPattern]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let frame = loop {
-            if let Some(f) = m.capture(&CaptureDevice::TestPattern) {
-                break f;
-            }
-            assert!(std::time::Instant::now() < deadline, "no frame");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        m.sync_captures(canvas, 30, &[CaptureDevice::TestPattern]);
+        let frame = first_frame(&m, &CaptureDevice::TestPattern).expect("a frame");
         assert_eq!((frame.width, frame.height), (320, 180));
         assert_eq!(frame.rgba.len(), canvas.bytes());
-        m.sync_captures(Some(&ffmpeg), canvas, 30, &[]);
+        m.sync_captures(canvas, 30, &[]);
         assert!(m.capture(&CaptureDevice::TestPattern).is_none());
+    }
+
+    fn first_frame(m: &Media, device: &CaptureDevice) -> Option<Arc<Frame>> {
+        (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            m.capture(device)
+        })
+    }
+
+    #[test]
+    fn pictures_are_shrunk_to_the_canvas_never_enlarged() {
+        assert_eq!(shrunk(1920, 1080, Canvas::HD), (1280, 720));
+        assert_eq!(shrunk(640, 480, Canvas::HD), (640, 480));
+        assert_eq!(shrunk(1000, 2000, Canvas::HD), (360, 720));
+    }
+
+    #[test]
+    fn bgra_becomes_opaque_rgba() {
+        let feed = Feed::new(Canvas::HD, 30);
+        feed.fail("before".into());
+        feed.publish_bgra(&[1, 2, 3, 0], 1, 1);
+        assert_eq!(lock(&feed.0.latest).as_ref().unwrap().rgba, [3, 2, 1, 255]);
+        assert!(lock(&feed.0.error).is_none());
+        feed.publish_bgra(&[9; 2560 * 1440 * 4], 2560, 1440);
+        let frame = lock(&feed.0.latest).clone().unwrap();
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        assert_eq!(&frame.rgba[..4], &[9, 9, 9, 255]);
+    }
+
+    /// Films this computer's screen: only when asked, a build machine may have none.
+    #[test]
+    #[ignore]
+    fn the_real_screen_and_windows() {
+        let m = Media::default();
+        let screen = CaptureDevice::Screen {
+            region: None,
+            monitor: String::new(),
+        };
+        let mut wanted = vec![screen];
+        let devices = list_devices(None);
+        eprintln!("{devices:?}");
+        if let Ok(title) = std::env::var("DIRECT_CAST_WINDOW") {
+            wanted.push(CaptureDevice::Window { title });
+        }
+        m.sync_captures(Canvas::HD, 30, &wanted);
+        for (i, device) in wanted.iter().enumerate() {
+            let frame = first_frame(&m, device);
+            let frame = frame.unwrap_or_else(|| panic!("{:?}", m.capture_error(device)));
+            eprintln!("{}: {}x{}", device.label(), frame.width, frame.height);
+            let mut pictures = 0;
+            let mut last = frame.clone();
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+                if let Some(f) = m.capture(device)
+                    && !Arc::ptr_eq(&f, &last)
+                {
+                    pictures += 1;
+                    last = f;
+                }
+            }
+            eprintln!("  {pictures} pictures in 3 s");
+            let mut levels = [false; 256];
+            for px in last.rgba.chunks_exact(4) {
+                levels[usize::from(px[1])] = true;
+            }
+            let levels = levels.iter().filter(|l| **l).count();
+            eprintln!("  {levels} levels of green");
+            assert!(levels > 1, "a plain picture");
+            if let Some(dir) = std::env::var_os("DIRECT_CAST_SHOTS") {
+                image::RgbaImage::from_raw(last.width, last.height, last.rgba.clone())
+                    .unwrap()
+                    .save(Path::new(&dir).join(format!("capture{i}.png")))
+                    .unwrap();
+            }
+        }
     }
 }

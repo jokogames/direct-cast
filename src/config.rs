@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::scene::SceneCollection;
+use crate::theme::Accent;
 
 const CLIENT_ID_ENV: &str = "DIRECT_CAST_TWITCH_CLIENT_ID";
 
@@ -49,6 +50,8 @@ pub struct Config {
     pub fps: u32,
     /// Empty means auto-detect.
     pub ffmpeg_path: String,
+    /// The color of the interface.
+    pub accent: Accent,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             video_bitrate_kbps: 3000,
             fps: 30,
             ffmpeg_path: String::new(),
+            accent: Accent::default(),
         }
     }
 }
@@ -200,6 +204,7 @@ mod tests {
     #[test]
     fn roundtrips_through_toml() {
         let c = Config {
+            accent: Accent::Green,
             twitch_client_id: "abc".into(),
             encoder: Encoder::X264,
             video_bitrate_kbps: 4500,

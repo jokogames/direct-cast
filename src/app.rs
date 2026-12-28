@@ -1,5 +1,6 @@
 //! The app's state, and what the buttons of the window start. The views are in `views`.
 
+mod properties;
 mod views;
 
 use crate::lang::t;
@@ -13,7 +14,7 @@ use eframe::egui;
 
 use crate::config::{self, Config};
 use crate::media::{self, Devices, Media};
-use crate::scene::{Canvas, Renderer, SceneCollection, Source, SourceKind, fit_in_box};
+use crate::scene::{Canvas, Renderer, SceneCollection, Source, SourceKind, place};
 use crate::stream::{self, Stream, StreamSettings};
 use crate::sync::{lock, read, write};
 use crate::theme;
@@ -105,6 +106,7 @@ fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[S
     egui::ComboBox::from_label(label)
         .selected_text(shown)
         .width(200.0)
+        .truncate()
         .show_ui(ui, |ui| {
             for o in options {
                 changed |= ui.selectable_value(value, o.clone(), o).changed();
@@ -116,24 +118,52 @@ fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[S
     changed
 }
 
-/// The rectangle a source covers on the canvas, for picking and outlining it in the preview.
-fn source_bounds(src: &Source, frame_size: Option<(u32, u32)>) -> Option<[f32; 4]> {
-    match &src.kind {
-        SourceKind::Audio { .. } => None,
-        SourceKind::Text { text, size, .. } => {
-            let w = (text.chars().count().max(1) as f32) * size * 0.55;
-            Some([src.x - w / 2.0, src.y - size / 2.0, w, *size])
-        }
-        _ => Some(match frame_size {
-            Some((fw, fh)) => fit_in_box(fw, fh, src.x, src.y, src.width, src.height),
-            None => [
-                src.x - src.width / 2.0,
-                src.y - src.height / 2.0,
-                src.width,
-                src.height,
-            ],
-        }),
+/// Where a source is on the canvas: its rectangle before rotation, and its angle.
+#[derive(Clone, Copy)]
+struct Outline {
+    rect: [f32; 4],
+    angle: f32,
+}
+
+impl Outline {
+    fn center(&self) -> egui::Pos2 {
+        let [x, y, w, h] = self.rect;
+        egui::pos2(x + w / 2.0, y + h / 2.0)
     }
+
+    fn corners(&self) -> [egui::Pos2; 4] {
+        let [_, _, w, h] = self.rect;
+        let turn = egui::emath::Rot2::from_angle(self.angle);
+        [(-w, -h), (w, -h), (w, h), (-w, h)]
+            .map(|(x, y)| self.center() + turn * egui::vec2(x / 2.0, y / 2.0))
+    }
+
+    fn contains(&self, p: egui::Pos2) -> bool {
+        let [_, _, w, h] = self.rect;
+        let back = egui::emath::Rot2::from_angle(-self.angle);
+        let d = back * (p - self.center());
+        d.x.abs() <= w / 2.0 && d.y.abs() <= h / 2.0
+    }
+}
+
+fn outline(src: &Source, renderer: &Renderer, media: &Media) -> Option<Outline> {
+    if matches!(src.kind, SourceKind::Audio { .. }) {
+        return None;
+    }
+    let rect = match renderer.pixels(src, media) {
+        Some(f) => place(src, f.width, f.height).to,
+        // Nothing to show yet: its box.
+        None => [
+            src.x - src.width / 2.0,
+            src.y - src.height / 2.0,
+            src.width,
+            src.height,
+        ],
+    };
+    Some(Outline {
+        rect,
+        angle: src.look.rotation.to_radians(),
+    })
 }
 
 /// Largest size of the canvas's proportions fitting in `avail`.
@@ -151,7 +181,9 @@ fn fit_canvas(avail: egui::Vec2, canvas: Canvas) -> egui::Vec2 {
 impl DirectCastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
-        let mut app = Self::with(&cc.egui_ctx, Config::load(), config::load_scenes());
+        let config = Config::load();
+        theme::set_accent(&cc.egui_ctx, config.accent);
+        let mut app = Self::with(&cc.egui_ctx, config, config::load_scenes());
         app.persist = true;
         app.ffmpeg = stream::find_ffmpeg(&app.config.ffmpeg_path);
         app.refresh_devices();
@@ -197,9 +229,8 @@ impl DirectCastApp {
     }
 
     fn refresh_devices(&mut self) {
-        if let Some(ffmpeg) = self.ffmpeg.clone() {
-            self.spawn(move || Msg::Devices(media::list_devices(&ffmpeg)));
-        }
+        let ffmpeg = self.ffmpeg.clone();
+        self.spawn(move || Msg::Devices(media::list_devices(ffmpeg.as_deref())));
     }
 
     /// Writes the scenes a second after the last change, not at every keystroke.
@@ -466,7 +497,7 @@ impl DirectCastApp {
 
     /// The preview, where a click picks a source and a drag moves it.
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let Some(tex) = &self.preview_tex else {
+        let (Some(tex), Some(renderer)) = (&self.preview_tex, &self.renderer) else {
             return;
         };
         let mut sc = write(&self.scenes);
@@ -484,18 +515,11 @@ impl DirectCastApp {
             // On air: the whole picture is outlined in red.
             let red = egui::Stroke::new(3.0, theme::LIVE);
             ui.painter()
-                .rect_stroke(rect, 4.0, red, egui::StrokeKind::Outside);
+                .rect_stroke(rect, 0.0, red, egui::StrokeKind::Outside);
         }
         let scale = rect.width() / canvas.width as f32;
         let to_canvas = |p: egui::Pos2| ((p - rect.min) / scale).to_pos2();
         let media = self.media.clone();
-        let frame_size = |src: &Source| match &src.kind {
-            SourceKind::Image { path } => media.image_error(path).is_none().then(|| {
-                crate::scene::FrameSource::image(media.as_ref(), path).map(|f| (f.width, f.height))
-            })?,
-            SourceKind::Capture { .. } => Some((canvas.width, canvas.height)),
-            _ => None,
-        };
 
         if (response.clicked() || response.drag_started())
             && let Some(p) = response.interact_pointer_pos()
@@ -508,11 +532,7 @@ impl DirectCastApp {
                 .enumerate()
                 .rev()
                 .filter(|(_, s)| s.visible)
-                .find(|(_, s)| {
-                    source_bounds(s, frame_size(s)).is_some_and(|[x, y, w, h]| {
-                        p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h
-                    })
-                })
+                .find(|(_, s)| outline(s, renderer, &media).is_some_and(|o| o.contains(p)))
                 .map(|(i, _)| i);
             if let Some(i) = hit {
                 self.selected_source = i;
@@ -523,6 +543,7 @@ impl DirectCastApp {
             let d = response.drag_delta() / scale;
             if let Some(src) = sc.active_scene_mut().sources.get_mut(selected)
                 && !matches!(src.kind, SourceKind::Audio { .. })
+                && !src.locked
                 && d != egui::Vec2::ZERO
             {
                 src.x = (src.x + d.x).clamp(0.0, canvas.width as f32);
@@ -531,18 +552,13 @@ impl DirectCastApp {
             }
         }
         if let Some(src) = sc.active_scene().sources.get(selected)
-            && let Some([x, y, w, h]) = source_bounds(src, frame_size(src))
+            && let Some(o) = outline(src, renderer, &media)
         {
-            let r = egui::Rect::from_min_size(
-                rect.min + egui::vec2(x, y) * scale,
-                egui::vec2(w, h) * scale,
-            );
-            ui.painter().rect_stroke(
-                r.intersect(rect),
-                0.0,
-                egui::Stroke::new(2.0, theme::ACCENT_HOVER),
-                egui::StrokeKind::Outside,
-            );
+            let corners = o.corners().map(|p| rect.min + p.to_vec2() * scale);
+            let line = egui::Stroke::new(2.0, theme::accent_light());
+            ui.painter()
+                .with_clip_rect(rect.expand(2.0))
+                .add(egui::Shape::closed_line(corners.to_vec(), line));
         }
     }
 }
@@ -553,12 +569,8 @@ impl eframe::App for DirectCastApp {
         self.handle_messages();
         let live = {
             let sc = read(&self.scenes);
-            self.media.sync_captures(
-                self.ffmpeg.as_deref(),
-                sc.canvas,
-                self.config.fps,
-                &sc.wanted_captures(),
-            );
+            self.media
+                .sync_captures(sc.canvas, self.config.fps, &sc.wanted_captures());
             sc.active_scene().is_live()
         };
         self.save_scenes_when_idle(false);
@@ -624,6 +636,13 @@ mod tests {
         let mut scenes = SceneCollection::with_test_scene();
         let canvas = scenes.canvas;
         scenes.scenes[0].name = "Jeu".into();
+        scenes.scenes[0].background_bottom = Some([20, 70, 130, 255]);
+        let title = &mut scenes.scenes[0].sources[0];
+        (title.name, title.look.rotation) = ("Titre".into(), -6.0);
+        if let SourceKind::Text { text, style, .. } = &mut title.kind {
+            *text = "Direct\nce soir".into();
+            (style.outline, style.shadow) = (5.0, true);
+        }
         for name in ["Pause", "Discussion"] {
             scenes.scenes.push(crate::scene::Scene::empty(name));
         }
@@ -637,6 +656,7 @@ mod tests {
         for (shot, size, login) in [
             ("main", [1400.0, 820.0], false),
             ("small", [960.0, 600.0], false),
+            ("tall", [1400.0, 1500.0], false),
             ("login", [1400.0, 820.0], true),
         ] {
             let mut builder = egui_kittest::Harness::builder()

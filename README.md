@@ -4,9 +4,10 @@ Logiciel de streaming pour Windows, en Rust (egui) : compose une scène et la di
 
 ## État
 
-Version 0.2 :
+En cours, après la 0.3 :
 - connexion au compte Twitch ;
 - plusieurs scènes (ajouter, dupliquer, renommer, supprimer), gardées d'une session à l'autre ;
+- propriétés : opacité, rotation, miroir, recadrage, bordure, contour et ombre du texte, fond en dégradé ou en image ;
 - sources : texte, image, capture d'écran (entier ou une zone), capture de fenêtre, webcam,
   mire de test, et entrées audio mixées dans le stream ;
 - aperçu où l'on clique une source pour la choisir et la fait glisser pour la déplacer ;
