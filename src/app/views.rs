@@ -67,6 +67,12 @@ impl DirectCastApp {
             .size_range(270.0..=420.0)
             .frame(theme::bar(theme::PANEL))
             .show(ui, |ui| {
+                if matches!(self.auth, Auth::LoggedIn(_)) {
+                    self.tabs(ui);
+                    if self.talk.open {
+                        return self.chat_panel(ui);
+                    }
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
             });
         if self.show_log {
@@ -172,6 +178,7 @@ impl DirectCastApp {
                     }
                 }
             }
+            self.record_button(ui);
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let log = t("Technical log", "Journal technique");
@@ -179,11 +186,65 @@ impl DirectCastApp {
                     self.show_log = !self.show_log;
                 }
                 self.history_buttons(ui);
+                self.mute_button(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     self.status(ui);
                 });
             });
         });
+    }
+
+    /// Cuts every microphone, or gives them back.
+    fn mute_button(&mut self, ui: &mut egui::Ui) {
+        let muted = self.audio.is_muted();
+        let clicked = if muted {
+            let label = t("Microphones off", "Micros coupés");
+            let label = format!("{}  {label}", icon::MICROPHONE_SLASH);
+            let button = egui::Button::new(RichText::new(label).color(TEXT)).fill(LIVE);
+            ui.add(button.min_size(egui::vec2(0.0, 28.0))).clicked()
+        } else {
+            let mute = t("Cut the microphones", "Couper les micros");
+            theme::icon_button(ui, true, icon::MICROPHONE, mute)
+        };
+        if clicked {
+            self.audio.mute(!muted);
+        }
+    }
+
+    fn record_button(&mut self, ui: &mut egui::Ui) {
+        let since = self.recording.as_ref().map(|(r, _)| r.started.elapsed());
+        let (label, hint) = match since {
+            Some(time) => (
+                format!("{}  {}", icon::STOP, clock(time.as_secs())),
+                t("Stop recording", "Arrêter l'enregistrement"),
+            ),
+            None => (
+                format!("{}  {}", icon::RECORD, t("Record", "Enregistrer")),
+                t(
+                    "Records to a file, streaming or not",
+                    "Enregistre dans un fichier, en stream ou non",
+                ),
+            ),
+        };
+        let mut button =
+            egui::Button::new(RichText::new(label).size(15.0)).min_size(egui::vec2(120.0, 42.0));
+        if since.is_some() {
+            button = button.stroke(egui::Stroke::new(2.0, LIVE));
+        }
+        if ui.add(button).on_hover_text(hint).clicked() {
+            match since {
+                Some(_) => self.stop_recording(),
+                None => self.start_recording(),
+            }
+        }
+        if let Some(path) = &self.recorded {
+            let hint = t("Open the recordings", "Ouvrir les enregistrements");
+            if theme::icon_button(ui, true, icon::FOLDER_OPEN, hint)
+                && let Some(folder) = path.parent()
+            {
+                let _ = open::that(folder);
+            }
+        }
     }
 
     fn status(&self, ui: &mut egui::Ui) {
@@ -259,10 +320,8 @@ impl DirectCastApp {
                     }
                     clicked
                 });
-                if let Some(i) = clicked.filter(|i| *i != active) {
-                    sc.active = i;
+                if clicked.is_some_and(|i| sc.go_to(i)) {
                     self.selected_source = 0;
-                    changed = true;
                 }
                 ui.horizontal(|ui| {
                     if theme::icon_button(ui, true, icon::PLUS, t("New scene", "Nouvelle scène")) {
@@ -275,6 +334,7 @@ impl DirectCastApp {
                     let duplicate = t("Duplicate the scene", "Dupliquer la scène");
                     if theme::icon_button(ui, true, icon::COPY, duplicate) {
                         let mut copy = sc.active_scene().clone();
+                        copy.hotkey = None;
                         copy.name = sc.fresh_name(&format!("{} {}", copy.name, t("copy", "copie")));
                         let at = sc.active + 1;
                         sc.scenes.insert(at, copy);

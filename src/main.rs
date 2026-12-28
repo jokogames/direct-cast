@@ -6,8 +6,11 @@ mod audio;
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod h264;
+mod hotkeys;
 mod lang;
 mod media;
+#[cfg(windows)]
+mod mp4;
 #[cfg(windows)]
 mod native;
 #[cfg_attr(not(windows), allow(dead_code))]

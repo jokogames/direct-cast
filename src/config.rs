@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::Shortcuts;
 use crate::scene::SceneCollection;
 use crate::theme::Accent;
 
@@ -40,6 +41,8 @@ pub struct Config {
     /// What ffmpeg encodes with.
     pub encoder: Encoder,
     pub video_bitrate_kbps: u32,
+    /// The bitrate of recordings: the disk takes much more than the network.
+    pub record_kbps: u32,
     /// Frames per second of the stream (30 or 60).
     pub fps: u32,
     /// Show the infos of the stream before it starts.
@@ -48,6 +51,8 @@ pub struct Config {
     pub ffmpeg_path: String,
     /// The color of the interface.
     pub accent: Accent,
+    /// Keys that act whatever program is in front.
+    pub shortcuts: Shortcuts,
 }
 
 impl Default for Config {
@@ -57,10 +62,12 @@ impl Default for Config {
             use_ffmpeg: false,
             encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
+            record_kbps: 12_000,
             fps: 30,
             check_infos: true,
             ffmpeg_path: String::new(),
             accent: Accent::default(),
+            shortcuts: Shortcuts::default(),
         }
     }
 }
@@ -108,6 +115,15 @@ impl Config {
         std::fs::write(&path, toml::to_string_pretty(self)?)
             .with_context(|| format!("écriture de {}", path.display()))
     }
+}
+
+/// Where recordings go, in the Videos of the person.
+pub fn recordings_dir() -> Result<PathBuf> {
+    let dirs = directories::UserDirs::new().context("dossier personnel introuvable")?;
+    let videos = dirs.video_dir().unwrap_or(dirs.home_dir());
+    let dir = videos.join("Direct Cast");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 fn scenes_path() -> Result<PathBuf> {
@@ -207,9 +223,14 @@ mod tests {
             use_ffmpeg: true,
             encoder: Encoder::X264,
             video_bitrate_kbps: 4500,
+            record_kbps: 20_000,
             fps: 60,
             check_infos: false,
             ffmpeg_path: r"C:\ffmpeg\ffmpeg.exe".into(),
+            shortcuts: Shortcuts {
+                record: "Ctrl+Shift+F9".parse().ok(),
+                ..Default::default()
+            },
         };
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(Config::parse(Some(&text), None), c);

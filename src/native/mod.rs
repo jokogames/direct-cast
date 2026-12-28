@@ -7,6 +7,7 @@
 
 mod cursor;
 mod encode;
+mod hotkeys;
 mod screen;
 mod sound;
 mod webcam;
@@ -16,12 +17,14 @@ use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::audio::Sink;
 use crate::media::Feed;
 use crate::scene::CaptureDevice;
 
 pub use encode::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder};
+pub use hotkeys::{Hotkeys, Pressed};
 pub use screen::monitors;
 pub use sound::names as microphones;
 pub use webcam::names as webcams;
@@ -29,6 +32,16 @@ pub use window::titles as windows;
 
 /// How long to wait before trying again what failed.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// The date and time here, fit for the name of a file.
+pub fn local_time() -> String {
+    // SAFETY: only reads the clock.
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
 
 /// Films `device` until the feed is stopped.
 pub fn film(device: &CaptureDevice, feed: &Feed) {

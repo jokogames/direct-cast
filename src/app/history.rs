@@ -85,6 +85,9 @@ impl History {
     fn restore(&mut self, scenes: &mut SceneCollection) {
         self.now.revision = scenes.revision + 1;
         self.seen = self.now.revision;
+        // Settings, not edits.
+        self.now.transition = scenes.transition;
+        self.now.transition_ms = scenes.transition_ms;
         *scenes = self.now.clone();
     }
 }

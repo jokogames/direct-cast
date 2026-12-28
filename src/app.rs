@@ -1,5 +1,6 @@
 //! The app's state, and what the buttons of the window start. The views are in `views`.
 
+mod chat;
 mod history;
 mod infos;
 mod properties;
@@ -16,17 +17,22 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use chat::Talk;
 use history::History;
 use infos::Infos;
 
 use crate::audio::Audio;
 use crate::config::{self, Config, Encoder};
+use crate::hotkeys::{Action, Combo};
 use crate::media::{self, Devices, Media};
+#[cfg(windows)]
+use crate::native;
 use crate::scene::{Canvas, Renderer, SceneCollection, Source};
 use crate::stream::{self, Stream, StreamSettings};
-use crate::sync::{lock, read};
+use crate::sync::{lock, read, write};
 use crate::theme;
 use crate::twitch::channel::{Book, Category, Info};
+use crate::twitch::chat::Event;
 use crate::twitch::{self, Account, DeviceCode, Session, Tokens};
 
 /// Login messages carry the attempt number so a cancelled attempt cannot sign in later.
@@ -46,6 +52,11 @@ enum Msg {
     Categories(String, Result<Vec<Category>, String>),
     /// The picture at an address.
     Picture(String, Option<image::RgbaImage>),
+    Chat(Event),
+    /// Whether this message could be sent.
+    ChatSent(String, Result<(), String>),
+    #[cfg(windows)]
+    Key(native::Pressed),
 }
 
 enum Auth {
@@ -73,6 +84,8 @@ pub struct DirectCastApp {
     preview_buf: Vec<u8>,
     preview_rev: u64,
     preview_frame: u64,
+    /// Whether the picture was moving by itself.
+    preview_moved: bool,
     preview_at: Instant,
     preview_tex: Option<egui::TextureHandle>,
     /// Its place in the active scene, or `NOTHING`.
@@ -83,10 +96,23 @@ pub struct DirectCastApp {
     history: History,
     show_shortcuts: bool,
     infos: Infos,
+    talk: Talk,
+    /// Listens to the global shortcuts, and what it was last asked.
+    #[cfg(windows)]
+    hotkeys: Option<native::Hotkeys>,
+    #[cfg(windows)]
+    asked_keys: Vec<(Combo, Action)>,
+    /// Those another program holds.
+    taken: Vec<Combo>,
+    /// The shortcut being set: the next keys are for it.
+    capturing: Option<&'static str>,
     /// Where the picture is in the window.
     #[cfg(test)]
     stage: egui::Rect,
     stream: Option<Stream>,
+    /// What is being recorded and where, then where the last recording is.
+    recording: Option<(Stream, PathBuf)>,
+    recorded: Option<PathBuf>,
     stream_starting: bool,
     stream_error: Option<String>,
     stream_notice: Option<String>,
@@ -193,6 +219,7 @@ impl DirectCastApp {
             preview_buf: Vec::new(),
             preview_rev: 0,
             preview_frame: 0,
+            preview_moved: false,
             preview_at: Instant::now(),
             preview_tex: None,
             selected_source: 0,
@@ -201,9 +228,18 @@ impl DirectCastApp {
             history,
             show_shortcuts: false,
             infos: Infos::default(),
+            talk: Talk::default(),
+            #[cfg(windows)]
+            hotkeys: None,
+            #[cfg(windows)]
+            asked_keys: Vec::new(),
+            taken: Vec::new(),
+            capturing: None,
             #[cfg(test)]
             stage: egui::Rect::NOTHING,
             stream: None,
+            recording: None,
+            recorded: None,
             stream_starting: false,
             stream_error: renderer.as_ref().err().map(|e| e.to_string()),
             stream_notice: None,
@@ -275,6 +311,7 @@ impl DirectCastApp {
         let client_id = self.config.twitch_client_id.clone();
         self.auth = Auth::LoggedIn(Arc::new(Session::new(client_id, tokens, account)));
         self.fetch_infos();
+        self.follow_chat();
     }
 
     fn start_login(&mut self) {
@@ -315,6 +352,7 @@ impl DirectCastApp {
         self.stop_stream();
         twitch::clear_tokens();
         self.infos.now = None;
+        self.talk = Talk::default();
         self.auth = Auth::LoggedOut;
     }
 
@@ -358,6 +396,7 @@ impl DirectCastApp {
             canvas,
             fps: self.config.fps,
             url,
+            file: None,
         };
         let (scenes, media) = (self.scenes.clone(), self.media.clone());
         match Stream::start(settings, scenes, media, self.audio.clone()) {
@@ -383,6 +422,98 @@ impl DirectCastApp {
             s.stop();
         }
         self.stream_starting = false;
+    }
+
+    fn start_recording(&mut self) {
+        self.stream_error = None;
+        match self.record() {
+            Ok(recording) => self.recording = Some(recording),
+            Err(e) => self.stream_error = Some(format!("{e:#}")),
+        }
+    }
+
+    #[cfg(windows)]
+    fn record(&self) -> anyhow::Result<(Stream, PathBuf)> {
+        let name = format!("{}.mp4", crate::native::local_time());
+        let path = config::recordings_dir()?.join(name);
+        let settings = StreamSettings {
+            ffmpeg: None,
+            bitrate_kbps: self.config.record_kbps,
+            canvas: read(&self.scenes).canvas,
+            fps: self.config.fps,
+            url: String::new(),
+            file: Some(path.clone()),
+        };
+        let (scenes, media) = (self.scenes.clone(), self.media.clone());
+        let stream = Stream::start(settings, scenes, media, self.audio.clone())?;
+        Ok((stream, path))
+    }
+
+    #[cfg(not(windows))]
+    fn record(&self) -> anyhow::Result<(Stream, PathBuf)> {
+        anyhow::bail!("seulement sous Windows")
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some((mut recording, path)) = self.recording.take() {
+            recording.stop();
+            if path.exists() {
+                self.recorded = Some(path);
+            }
+        }
+    }
+
+    /// Whether pictures go somewhere: their size and rate must then stay as they are.
+    fn is_filming(&self) -> bool {
+        self.stream.is_some() || self.stream_starting || self.recording.is_some()
+    }
+
+    /// Does what a global shortcut asks.
+    #[cfg(windows)]
+    fn act(&mut self, action: &Action) {
+        match action {
+            Action::Stream if self.stream.is_some() => self.stop_stream(),
+            // Nobody is there to look at the infos: straight on.
+            Action::Stream if !self.stream_starting => self.start_stream(),
+            Action::Stream => {}
+            Action::Record if self.recording.is_some() => self.stop_recording(),
+            Action::Record => self.start_recording(),
+            Action::Mute => self.audio.mute(!self.audio.is_muted()),
+            Action::NextScene | Action::PreviousScene | Action::Scene(_) => {
+                let mut sc = write(&self.scenes);
+                let (n, at) = (sc.scenes.len(), sc.active);
+                let to = match action {
+                    Action::NextScene => Some((at + 1) % n),
+                    Action::PreviousScene => Some((at + n - 1) % n),
+                    Action::Scene(name) => sc.scenes.iter().position(|s| s.name == *name),
+                    _ => None,
+                };
+                if to.is_some_and(|to| sc.go_to(to)) {
+                    self.selected_source = 0;
+                }
+            }
+        }
+    }
+
+    /// Asks Windows for the shortcuts now set, and for none while one is being chosen.
+    #[cfg(windows)]
+    fn follow_hotkeys(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let wanted = match self.capturing {
+            Some(_) => Vec::new(),
+            None => self.config.shortcuts.all(&read(&self.scenes).scenes),
+        };
+        if wanted == self.asked_keys {
+            return;
+        }
+        self.taken.clear();
+        let send = self.sender();
+        self.hotkeys
+            .get_or_insert_with(|| native::Hotkeys::new(move |p| send(Msg::Key(p))))
+            .set(wanted.clone());
+        self.asked_keys = wanted;
     }
 
     fn save_config(&mut self) {
@@ -426,6 +557,12 @@ impl DirectCastApp {
                 Msg::InfosChanged(got) => self.infos_changed(got),
                 Msg::Categories(query, got) => self.categories_received(&query, got),
                 Msg::Picture(url, picture) => self.picture_received(url, picture),
+                Msg::Chat(event) => self.talk.hear(event),
+                Msg::ChatSent(text, done) => self.talk.sent(text, done),
+                #[cfg(windows)]
+                Msg::Key(native::Pressed::Do(action)) => self.act(&action),
+                #[cfg(windows)]
+                Msg::Key(native::Pressed::Taken(combo)) => self.taken.push(combo),
             }
         }
         let ended = self
@@ -439,6 +576,17 @@ impl DirectCastApp {
             self.show_log = true;
             self.stop_stream();
         }
+        let ended = self
+            .recording
+            .as_ref()
+            .filter(|(r, _)| r.stats.stopped.load(Ordering::Relaxed))
+            .map(|(r, _)| lock(&r.stats.error).clone());
+        if let Some(err) = ended {
+            self.stream_error = err.or(Some(
+                t("the recording stopped", "l'enregistrement s'est arrêté").into(),
+            ));
+            self.stop_recording();
+        }
     }
 
     fn update_preview(&mut self, ctx: &egui::Context) {
@@ -447,13 +595,15 @@ impl DirectCastApp {
         };
         let (canvas, rev, live) = {
             let sc = read(&self.scenes);
-            (sc.canvas, sc.revision, sc.active_scene().is_live())
+            (sc.canvas, sc.revision, sc.is_moving())
         };
         let size = [canvas.width as usize, canvas.height as usize];
-        // While streaming, show what is sent rather than composing it a second time.
+        // While filming, show what is sent rather than composing it once more.
+        let recording = self.recording.as_ref().map(|(r, _)| r);
         let sent = self
             .stream
             .as_ref()
+            .or(recording)
             .and_then(|s| lock(&s.stats.last_frame).clone())
             .filter(|(_, f)| f.len() == canvas.bytes());
         let img = if let Some((n, frame)) = sent {
@@ -463,17 +613,13 @@ impl DirectCastApp {
             self.preview_frame = n;
             egui::ColorImage::from_rgba_unmultiplied(size, &frame)
         } else {
-            let stale = rev != self.preview_rev || self.preview_tex.is_none();
+            let ended = std::mem::replace(&mut self.preview_moved, live) && !live;
+            let stale = ended || rev != self.preview_rev || self.preview_tex.is_none();
             if !stale && !(live && self.preview_at.elapsed() >= PREVIEW_PERIOD) {
                 return;
             }
             let sc = read(&self.scenes);
-            renderer.render(
-                sc.active_scene(),
-                canvas,
-                self.media.as_ref(),
-                &mut self.preview_buf,
-            );
+            renderer.show(&sc, canvas, self.media.as_ref(), &mut self.preview_buf);
             egui::ColorImage::from_rgba_unmultiplied(size, &self.preview_buf)
         };
         self.preview_rev = rev;
@@ -489,9 +635,14 @@ impl DirectCastApp {
 }
 
 impl eframe::App for DirectCastApp {
+    /// Also runs while the window is hidden, behind a game say.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages();
+        self.follow_scene();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_messages();
         let live = {
             let sc = read(&self.scenes);
             self.media
@@ -499,18 +650,19 @@ impl eframe::App for DirectCastApp {
             let audio = sc.wanted_audio();
             self.audio.sync(&audio);
             // Meters move by themselves, like captures.
-            sc.active_scene().is_live() || !audio.is_empty()
+            sc.is_moving() || self.preview_moved || !audio.is_empty()
         };
         self.save_scenes_when_idle(false);
         self.update_preview(&ctx);
 
         self.keyboard(&ctx);
-        self.follow_scene();
         self.show(ui);
+        #[cfg(windows)]
+        self.follow_hotkeys();
 
         if live {
             ctx.request_repaint_after(PREVIEW_PERIOD);
-        } else if self.stream.is_some() {
+        } else if self.is_filming() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -519,6 +671,7 @@ impl eframe::App for DirectCastApp {
 impl Drop for DirectCastApp {
     fn drop(&mut self) {
         self.stop_stream();
+        self.stop_recording();
         self.save_scenes_when_idle(true);
     }
 }
@@ -542,10 +695,12 @@ mod tests {
                 user_id: "1".into(),
                 login: "jokogames".into(),
                 can_edit: true,
+                can_chat: true,
             };
             let session = Session::new(String::new(), tokens, account);
             self.auth = Auth::LoggedIn(Arc::new(session));
             self.infos = infos::example();
+            self.talk = chat::example();
         }
     }
 
@@ -615,6 +770,7 @@ mod tests {
             ("login", [1400.0, 820.0], true),
             ("infos", [1366.0, 768.0], false),
             ("shortcuts", [1366.0, 900.0], false),
+            ("chat", [1366.0, 768.0], false),
         ] {
             let mut builder = egui_kittest::Harness::builder()
                 .with_size(size)
@@ -643,6 +799,7 @@ mod tests {
                     app.pretend_login();
                     app.infos.open = shot == "infos";
                     app.show_shortcuts = shot == "shortcuts";
+                    app.talk.open = shot == "chat";
                 }
                 app.audio.pretend(audio::DESKTOP, 0.3);
                 app.update_preview(&ui.ctx().clone());

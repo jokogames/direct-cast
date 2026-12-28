@@ -99,6 +99,8 @@ pub struct StreamSettings {
     pub fps: u32,
     /// Contains the stream key: never display it.
     pub url: String,
+    /// Record there rather than stream.
+    pub file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -146,7 +148,8 @@ impl Stream {
         audio: Arc<Audio>,
     ) -> Result<Self> {
         let renderer = Renderer::new()?;
-        let Some((ffmpeg, encoder)) = settings.ffmpeg.clone() else {
+        let ffmpeg = settings.ffmpeg.clone().filter(|_| settings.file.is_none());
+        let Some((ffmpeg, encoder)) = ffmpeg else {
             return Self::start_direct(settings, renderer, scenes, media, audio);
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -362,12 +365,12 @@ fn serve_audio(
     };
     out.set_nonblocking(false)?;
     out.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut sent = 0;
+    let (mut sent, mut listener) = (0, audio::Listener::default());
     while !stop.load(Ordering::Relaxed) {
         // As many samples as the time since the first picture: sound and picture stay together.
         let due = (start.elapsed().as_secs_f64() * audio::RATE as f64) as usize;
-        let inputs = read(scenes).active_scene().audio_inputs();
-        let mix = audio.mix(&inputs, due - sent);
+        let inputs = read(scenes).audio_inputs();
+        let mix = audio.mix(&mut listener, &inputs, due - sent);
         sent = due;
         let bytes: Vec<u8> = mix.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         out.write_all(&bytes)?;
@@ -388,16 +391,18 @@ fn frame_loop(
     let frame_dur = Duration::from_secs_f64(1.0 / f64::from(fps));
     let mut buf = Arc::new(Vec::new());
     let mut rendered_rev = 0;
+    let mut moved = false;
     let mut n: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         {
             let sc = read(scenes);
-            let scene = sc.active_scene();
-            // Captures change on their own: a live scene is composed every frame.
-            if sc.revision != rendered_rev || scene.is_live() {
-                renderer.render(scene, canvas, media, Arc::make_mut(&mut buf));
+            // Captures and transitions change on their own, and end with one last picture.
+            let moves = sc.is_moving();
+            if sc.revision != rendered_rev || moves || moved {
+                renderer.show(&sc, canvas, media, Arc::make_mut(&mut buf));
                 rendered_rev = sc.revision;
             }
+            moved = moves;
         }
         if stdin.write_all(&buf).is_err() {
             bail!("ffmpeg s'est arrêté (voir le journal)");
@@ -443,6 +448,7 @@ mod tests {
             canvas: Canvas::HD,
             fps: 30,
             url: "rtmp://live.twitch.tv/app/live_secret".into(),
+            file: None,
         }
     }
 
@@ -593,6 +599,7 @@ mod tests {
             canvas,
             fps: 30,
             url: out.display().to_string(),
+            file: None,
         };
         let mut stream =
             Stream::start(settings, Arc::new(RwLock::new(sc)), media, Arc::default()).unwrap();

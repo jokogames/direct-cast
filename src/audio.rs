@@ -38,8 +38,9 @@ struct Shared {
 
 #[derive(Default)]
 struct Queue {
+    /// The latest ones, and how many there ever were.
     samples: VecDeque<Sample>,
-    primed: bool,
+    pushed: u64,
 }
 
 impl Sink {
@@ -72,6 +73,7 @@ impl Sink {
             for s in samples {
                 peak = peak.max(s[0].abs()).max(s[1].abs());
                 queue.samples.push_back(s);
+                queue.pushed += 1;
             }
             let extra = queue.samples.len().saturating_sub(KEPT);
             queue.samples.drain(..extra);
@@ -85,23 +87,42 @@ impl Sink {
         faded(*lock(&self.0.level), Instant::now())
     }
 
-    /// Adds the next samples to `mix`, `volume` times as loud.
-    fn add_to(&self, mix: &mut [Sample], volume: f32) {
-        let mut queue = lock(&self.0.queue);
-        if !queue.primed && queue.samples.len() < PRIMED {
+    /// Adds the next samples to `mix`, `volume` times as loud, from where `place` is.
+    fn add_to(&self, mix: &mut [Sample], volume: f32, place: &mut Option<Place>) {
+        let queue = lock(&self.0.queue);
+        let (len, end) = (queue.samples.len(), queue.pushed);
+        let recent = end - len.min(PRIMED) as u64;
+        // Too old when the listener was slow, too new when the input has started again.
+        let known = place.filter(|p| (end - len as u64..=end).contains(&p.at));
+        let place = place.insert(known.unwrap_or(Place {
+            at: recent,
+            primed: false,
+        }));
+        let ready = (end - place.at) as usize;
+        if !place.primed && ready < PRIMED {
             return;
         }
-        queue.primed = true;
-        for out in mix {
-            let Some(s) = queue.samples.pop_front() else {
-                queue.primed = false;
-                return;
-            };
+        let samples = queue.samples.range(len - ready..);
+        for (out, s) in mix.iter_mut().zip(samples) {
             out[0] += s[0] * volume;
             out[1] += s[1] * volume;
         }
+        place.at += ready.min(mix.len()) as u64;
+        place.primed = ready >= mix.len();
     }
 }
+
+/// Up to where a listener has heard an input.
+#[derive(Clone, Copy)]
+struct Place {
+    at: u64,
+    /// Enough was gathered for it to be heard.
+    primed: bool,
+}
+
+/// Someone who takes the mix: each hears everything, at their own pace.
+#[derive(Default)]
+pub struct Listener(HashMap<String, Place>);
 
 /// A level falls back by itself, by half every tenth of a second.
 fn faded(level: Option<(f32, Instant)>, now: Instant) -> f32 {
@@ -123,6 +144,8 @@ impl Drop for Input {
 #[derive(Default)]
 pub struct Audio {
     inputs: Mutex<HashMap<String, Input>>,
+    /// Microphones are cut, whatever the scene.
+    muted: AtomicBool,
 }
 
 impl Audio {
@@ -137,6 +160,15 @@ impl Audio {
                 start(name.clone(), sink);
             }
         }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Cuts the microphones, or not: what the computer plays goes on.
+    pub fn mute(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 
     /// How loud an input is now: 1 is the loudest it can be.
@@ -159,15 +191,25 @@ impl Audio {
             .and_then(|i| lock(&i.0.0.error).clone())
     }
 
-    /// The next `frames` samples of these inputs, each with its volume. Meant for one caller:
-    /// samples given are gone.
-    pub fn mix(&self, inputs: &[(String, f32)], frames: usize) -> Vec<Sample> {
+    /// The next `frames` samples of these inputs for this listener, each with its volume.
+    pub fn mix(
+        &self,
+        listener: &mut Listener,
+        inputs: &[(String, f32)],
+        frames: usize,
+    ) -> Vec<Sample> {
         let mut mix = vec![[0.0; 2]; frames];
         let running = lock(&self.inputs);
         for (name, input) in running.iter() {
             // The same input twice is heard once, as loud as both.
             let volume = inputs.iter().filter(|(n, _)| n == name).map(|(_, v)| v);
-            input.0.add_to(&mut mix, volume.sum());
+            let cut = self.is_muted() && name != DESKTOP;
+            let volume = if cut { 0.0 } else { volume.sum() };
+            let mut place = listener.0.get(name).copied();
+            input.0.add_to(&mut mix, volume, &mut place);
+            if let Some(place) = place {
+                listener.0.insert(name.clone(), place);
+            }
         }
         for v in mix.iter_mut().flatten() {
             *v = limited(*v);
@@ -219,26 +261,51 @@ mod tests {
 
     #[test]
     fn inputs_are_added_with_their_volume() {
+        let mut me = Listener::default();
         let audio = with("a", 0.2, PRIMED);
         let sink = Sink::default();
         sink.push(std::iter::repeat_n([0.1, 0.0], PRIMED));
         lock(&audio.inputs).insert("b".into(), Input(sink));
-        let mix = audio.mix(&[("a".into(), 2.0), ("b".into(), 1.0)], 4);
+        let mix = audio.mix(&mut me, &[("a".into(), 2.0), ("b".into(), 1.0)], 4);
         assert!((mix[0][0] - 0.5).abs() < 1e-6 && (mix[3][1] - 0.4).abs() < 1e-6);
     }
 
     #[test]
     fn an_input_not_asked_for_is_silent_and_still_moves_on() {
+        let mut me = Listener::default();
         let audio = with("a", 0.2, PRIMED);
-        assert_eq!(audio.mix(&[], PRIMED), vec![[0.0; 2]; PRIMED]);
-        assert_eq!(audio.mix(&[("a".into(), 1.0)], 1), [[0.0; 2]]);
+        assert_eq!(audio.mix(&mut me, &[], PRIMED), vec![[0.0; 2]; PRIMED]);
+        assert_eq!(audio.mix(&mut me, &[("a".into(), 1.0)], 1), [[0.0; 2]]);
+    }
+
+    #[test]
+    fn muting_cuts_microphones_only() {
+        let audio = with("a", 0.2, PRIMED);
+        let sink = Sink::default();
+        sink.push(std::iter::repeat_n([0.1; 2], PRIMED));
+        lock(&audio.inputs).insert(DESKTOP.into(), Input(sink));
+        audio.mute(true);
+        let all = [("a".to_owned(), 1.0), (DESKTOP.to_owned(), 1.0)];
+        let mix = audio.mix(&mut Listener::default(), &all, 1);
+        assert_eq!(mix, [[0.1; 2]]);
+    }
+
+    #[test]
+    fn two_listeners_hear_the_same() {
+        let audio = with("a", 0.2, PRIMED);
+        let all = [("a".to_owned(), 1.0)];
+        let (mut one, mut two) = (Listener::default(), Listener::default());
+        let heard = audio.mix(&mut one, &all, PRIMED);
+        assert_eq!(heard, vec![[0.2; 2]; PRIMED]);
+        assert_eq!(audio.mix(&mut two, &all, PRIMED), heard);
     }
 
     #[test]
     fn a_dry_input_gathers_again_before_it_is_heard() {
+        let mut me = Listener::default();
         let audio = with("a", 0.2, PRIMED);
         let all = [("a".to_owned(), 1.0)];
-        let mix = audio.mix(&all, PRIMED + 1);
+        let mix = audio.mix(&mut me, &all, PRIMED + 1);
         assert_eq!((mix[PRIMED - 1][0], mix[PRIMED][0]), (0.2, 0.0));
         let push = |n| {
             lock(&audio.inputs)["a"]
@@ -246,9 +313,9 @@ mod tests {
                 .push(std::iter::repeat_n([0.2; 2], n))
         };
         push(10);
-        assert_eq!(audio.mix(&all, 5), [[0.0; 2]; 5]);
+        assert_eq!(audio.mix(&mut me, &all, 5), [[0.0; 2]; 5]);
         push(PRIMED);
-        assert_eq!(audio.mix(&all, 5), [[0.2; 2]; 5]);
+        assert_eq!(audio.mix(&mut me, &all, 5), [[0.2; 2]; 5]);
     }
 
     #[test]
@@ -283,11 +350,12 @@ mod tests {
         let audio = Audio::default();
         audio.sync(&[DESKTOP.into()]);
         let start = Instant::now();
+        let mut me = Listener::default();
         let (mut taken, mut heard, mut loudest) = (0, 0, 0.0f32);
         while start.elapsed() < Duration::from_secs(4) {
             std::thread::sleep(Duration::from_millis(20));
             let due = (start.elapsed().as_secs_f64() * RATE as f64) as usize;
-            let mix = audio.mix(&[(DESKTOP.into(), 1.0)], due - taken);
+            let mix = audio.mix(&mut me, &[(DESKTOP.into(), 1.0)], due - taken);
             taken = due;
             heard += mix.iter().filter(|s| s[0] != 0.0 || s[1] != 0.0).count();
             loudest = loudest.max(audio.level(DESKTOP));

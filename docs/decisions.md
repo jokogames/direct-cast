@@ -43,3 +43,12 @@ Les encodeurs H.264 (celui de la carte graphique s'il marche, sinon celui de Mic
 
 ## Gestes de l'aperçu
 Ceux d'OBS quand ils existent (Ctrl suspend l'aimantation, Alt recadre en tirant un bord, Maj libère les proportions), ceux des logiciels de dessin sinon (Alt en déplaçant copie, Maj garde l'axe, tourne par pas). Chaque geste repart de la source telle qu'elle était au début : rien ne s'accumule. Annuler garde des copies entières des scènes, petites, une par modification terminée.
+
+## Enregistrements en MP4 écrits par nous
+Pendant l'enregistrement le fichier est fragmenté (un morceau à chaque image entière, toutes les deux secondes) : après un plantage, seul le dernier est perdu. À la fin, une table complète est ajoutée et l'en-tête du début cache les fragments : le fichier devient un MP4 ordinaire, que lecteurs et logiciels de montage parcourent sans peine. L'enregistrement a son propre encodeur, car un disque accepte bien plus de débit que Twitch.
+
+## Raccourcis globaux vides au départ
+Une touche prise par `RegisterHotKey` ne marche plus ailleurs : rien n'est pris sans que la personne l'ait choisi. Une lettre seule est refusée, F12 aussi (Windows la réserve). Le raccourci du stream démarre sans montrer les infos : pendant un jeu, personne ne les verrait.
+
+## Transitions dans le modèle
+La scène quittée et l'heure du changement sont dans `SceneCollection` : l'aperçu, le flux et l'enregistrement calculent la même transition, chacun à sa cadence. Le son passe d'une scène à l'autre de la même façon.

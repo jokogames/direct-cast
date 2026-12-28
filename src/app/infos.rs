@@ -291,22 +291,23 @@ impl DirectCastApp {
 
     /// Logins from before the infos could be changed did not ask for it.
     fn ask_new_login(&mut self, ui: &mut egui::Ui) {
-        let label = t("Log in again", "Se reconnecter");
+        self.new_login_button(ui);
         let hint = t(
             "Once, to allow Direct Cast to change the title and the category",
             "Une fois, pour autoriser Direct Cast à changer le titre et la catégorie",
         );
+        ui.label(RichText::new(hint).color(MUTED));
+    }
+
+    /// Older logins did not ask for all that is needed now.
+    pub(super) fn new_login_button(&mut self, ui: &mut egui::Ui) {
+        let label = t("Log in again", "Se reconnecter");
         let free = self.stream.is_none() && !self.stream_starting;
-        if ui
-            .add_enabled(free, egui::Button::new(label))
-            .on_hover_text(hint)
-            .clicked()
-        {
+        if ui.add_enabled(free, egui::Button::new(label)).clicked() {
             self.logout();
             self.show_login = true;
             self.start_login();
         }
-        ui.label(RichText::new(hint).color(MUTED));
     }
 
     pub(super) fn infos_window(&mut self, ctx: &egui::Context) {

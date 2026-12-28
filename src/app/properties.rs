@@ -4,15 +4,19 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui;
-use egui::{Id, Response, RichText};
+use egui::{Id, Key, Response, RichText};
 use egui_phosphor::regular as icon;
 
 use super::views::kind_icon;
 use super::{DirectCastApp, device_combo, file_name, pick_image};
 use crate::audio::DESKTOP;
 use crate::config::{Config, Encoder, FPS_CHOICES};
+use crate::hotkeys::Combo;
 use crate::lang::t;
-use crate::scene::{Align, Canvas, CaptureDevice, Fit, Look, Scene, Source, SourceKind, TextStyle};
+use crate::scene::{
+    Align, Canvas, CaptureDevice, Fit, Look, Scene, SceneCollection, Source, SourceKind, TextStyle,
+    Transition,
+};
 use crate::sync::{read, write};
 use crate::theme::{self, Accent, MUTED, WARN};
 
@@ -327,6 +331,31 @@ fn look_properties(ui: &mut egui::Ui, look: &mut Look, canvas: Canvas) -> bool {
     changed
 }
 
+fn transition_settings(ui: &mut egui::Ui, scenes: &mut SceneCollection) {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        for (kind, name) in [
+            (Transition::Cut, t("Cut", "Coupe")),
+            (Transition::Fade, t("Fade", "Fondu")),
+            (Transition::Slide, t("Slide", "Glissement")),
+        ] {
+            changed |= ui
+                .selectable_value(&mut scenes.transition, kind, name)
+                .changed();
+        }
+    });
+    if scenes.transition != Transition::Cut {
+        field(ui, t("Length", "Durée"), |ui, id| {
+            let length = egui::Slider::new(&mut scenes.transition_ms, 100..=2000);
+            let length = length.step_by(50.0).suffix(" ms");
+            changed |= ui.add(length).labelled_by(id).changed();
+        });
+    }
+    if changed {
+        scenes.revision += 1;
+    }
+}
+
 impl DirectCastApp {
     pub(super) fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let scenes = self.scenes.clone();
@@ -352,9 +381,14 @@ impl DirectCastApp {
             }
         }
         theme::card(ui, icon::BROADCAST, t("Streaming", "Diffusion"), |ui| {
-            let idle = self.stream.is_none() && !self.stream_starting;
+            let idle = !self.is_filming();
             ui.add_enabled_ui(idle, |ui| self.output_settings(ui));
         });
+        theme::card(ui, icon::SWAP, "Transitions", |ui| {
+            transition_settings(ui, &mut write(&scenes));
+        });
+        let keys = t("Global shortcuts", "Raccourcis globaux");
+        theme::card(ui, icon::KEYBOARD, keys, |ui| self.shortcut_settings(ui));
         theme::card(ui, icon::PALETTE, "Interface", |ui| {
             self.interface_settings(ui)
         });
@@ -435,8 +469,10 @@ impl DirectCastApp {
         }
     }
 
-    fn scene_properties(&self, ui: &mut egui::Ui, scene: &mut Scene) -> bool {
+    fn scene_properties(&mut self, ui: &mut egui::Ui, scene: &mut Scene) -> bool {
         let mut changed = text_field(ui, t("Name", "Nom"), &mut scene.name);
+        let shortcut = t("Global key", "Touche");
+        changed |= self.combo_field(ui, shortcut, "scene", &mut scene.hotkey);
         changed |= color_field(ui, t("Background", "Fond"), &mut scene.background);
         let gradient = t("Gradient to", "Dégradé vers");
         let first = scene.background.map(|c| c.saturating_add(60));
@@ -452,6 +488,98 @@ impl DirectCastApp {
             changed = true;
         }
         changed
+    }
+
+    /// Keys that work from any program: click, then press them.
+    fn combo_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        id: &'static str,
+        combo: &mut Option<Combo>,
+    ) -> bool {
+        field(ui, label, |ui, label| {
+            let capturing = self.capturing == Some(id);
+            let shown = match combo {
+                _ if capturing => t("Press the keys…", "Appuie sur les touches…").to_owned(),
+                Some(combo) => combo.to_string(),
+                None => t("None", "Aucune").to_owned(),
+            };
+            let button = egui::Button::new(shown)
+                .selected(capturing)
+                .min_size(egui::vec2(120.0, 0.0));
+            if ui.add(button).labelled_by(label).clicked() {
+                self.capturing = (!capturing).then_some(id);
+                return false;
+            }
+            if combo.is_some() && !capturing {
+                let clear = t("Remove", "Retirer");
+                if ui.small_button(icon::X).on_hover_text(clear).clicked() {
+                    *combo = None;
+                    return true;
+                }
+            }
+            if !capturing {
+                return false;
+            }
+            let pressed = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*modifiers, *key)),
+                    _ => None,
+                })
+            });
+            match pressed {
+                Some((_, Key::Escape)) => self.capturing = None,
+                Some((modifiers, key)) => {
+                    // Keys that cannot be one are passed over, to try others.
+                    if let Some(new) = Combo::new(modifiers, key) {
+                        *combo = Some(new);
+                        self.capturing = None;
+                        return true;
+                    }
+                }
+                None => {}
+            }
+            false
+        })
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut egui::Ui) {
+        ui.small(t(
+            "They work during a game too. Use Ctrl, Alt or an F key.",
+            "Ils marchent aussi pendant un jeu. Utilise Ctrl, Alt ou une touche F.",
+        ));
+        let mut keys = self.config.shortcuts.clone();
+        let mut changed = false;
+        for (label, id, combo) in [
+            ("Stream", "stream", &mut keys.stream),
+            (t("Record", "Enregistrer"), "record", &mut keys.record),
+            (t("Mute mics", "Micros"), "mute", &mut keys.mute),
+            (t("Next scene", "Scène suiv."), "next", &mut keys.next_scene),
+            (
+                t("Prev. scene", "Scène préc."),
+                "previous",
+                &mut keys.previous_scene,
+            ),
+        ] {
+            changed |= self.combo_field(ui, label, id, combo);
+        }
+        for combo in &self.taken {
+            let taken = t(
+                "already used by another program",
+                "déjà pris par un autre programme",
+            );
+            ui.colored_label(WARN, format!("{combo} : {taken}"));
+        }
+        if changed {
+            self.config.shortcuts = keys;
+            self.save_config();
+        }
     }
 
     fn interface_settings(&mut self, ui: &mut egui::Ui) {
@@ -541,6 +669,12 @@ impl DirectCastApp {
         let bitrate = egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=8000);
         let r = ui
             .add(bitrate.step_by(100.0).suffix(" kb/s"))
+            .labelled_by(label.id);
+        save |= r.drag_stopped() || (r.changed() && !r.dragged());
+        let label = ui.label(t("Recording bitrate", "Débit des enregistrements"));
+        let bitrate = egui::Slider::new(&mut self.config.record_kbps, 2000..=40_000);
+        let r = ui
+            .add(bitrate.step_by(1000.0).suffix(" kb/s"))
             .labelled_by(label.id);
         save |= r.drag_stopped() || (r.changed() && !r.dragged());
         if save {

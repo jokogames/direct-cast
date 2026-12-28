@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::sync::lock;
 
 pub mod channel;
+pub mod chat;
 
 const EDIT_INFO: &str = "channel:manage:broadcast";
+const CHAT: [&str; 2] = ["user:read:chat", "user:write:chat"];
 /// All that is asked at once, so people log in once: the key, the infos of the stream, the chat.
 pub const SCOPES: &str =
     "channel:read:stream_key channel:manage:broadcast user:read:chat user:write:chat";
@@ -39,6 +41,8 @@ pub struct Account {
     pub login: String,
     /// Whether the person allowed changing the infos of the stream: older logins did not ask.
     pub can_edit: bool,
+    /// Whether they allowed reading and writing in the chat.
+    pub can_chat: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,10 +203,13 @@ fn validate(tokens: &Tokens) -> Result<Option<Account>> {
         bail!("validation du jeton impossible ({})", resp.status());
     }
     let v: ValidateResponse = resp.json()?;
+    let scopes = v.scopes.unwrap_or_default();
+    let allows = |scope: &str| scopes.iter().any(|s| s == scope);
     Ok(Some(Account {
         user_id: v.user_id,
         login: v.login,
-        can_edit: v.scopes.unwrap_or_default().iter().any(|s| s == EDIT_INFO),
+        can_edit: allows(EDIT_INFO),
+        can_chat: CHAT.into_iter().all(allows),
     }))
 }
 

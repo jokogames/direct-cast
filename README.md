@@ -12,6 +12,10 @@ En cours, après la 0.3 :
   mire de test, son du PC et micros mixés dans le stream, avec vumètre, volume et bouton pour couper ;
 - aperçu à la souris et au clavier : aimantation, redimensionnement, rotation, recadrage, copier et coller, annuler et rétablir (F1 montre tous les raccourcis) ;
 - infos du stream modifiables dans l'app, en direct aussi : titre, catégorie, tags, langue, préréglages liés aux scènes ;
+- chat Twitch dans l'app : lire, écrire, messages modérés retirés ;
+- enregistrement en MP4 dans Vidéos/Direct Cast, en stream ou non, avec son propre débit ;
+- transitions entre les scènes (coupe, fondu, glissement), pour l'image et le son ;
+- raccourcis globaux, qui marchent pendant un jeu : stream, enregistrement, micros, scènes ;
 - diffusion de 854×480 à 1920×1080, à 30 ou 60 i/s, de 1000 à 8000 kb/s, avec les encodeurs de Windows (ou ffmpeg, au choix).
 
 ## Lancer

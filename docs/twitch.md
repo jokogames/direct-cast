@@ -28,6 +28,10 @@ Un bandeau au-dessus de l'aperçu montre le titre, la catégorie et les tags en 
 - Préréglages et dernières catégories sont dans `stream-infos.json`, à côté des réglages. Une scène peut être liée à un préréglage : il est mis en place quand elle passe à l'antenne pendant un direct, ou au démarrage.
 - **Impossible par l'API** : le texte de la notification envoyée aux abonnés. Il se change dans le tableau de bord de Twitch.
 
+## Chat
+
+L'onglet « Chat » du panneau de droite. L'app écoute par EventSub en WebSocket (`wss://eventsub.wss.twitch.tv/ws`, `src/twitch/chat.rs`) : messages, messages supprimés, utilisateurs exclus, chat vidé. Elle se reconnecte seule, de plus en plus espacé (jusqu'à une minute), et suit les changements de serveur que Twitch demande, vers ses adresses seulement. L'envoi passe par `POST helix/chat/messages` (500 caractères). Les émotes sont montrées par leur nom.
+
 ## Diffusion
 
 La clé est récupérée à chaque démarrage via `GET helix/streams/key`, puis envoyée à `rtmp://live.twitch.tv/app/<clé>` (serveur d'ingestion choisi automatiquement par Twitch). La clé n'apparaît jamais dans l'interface : elle est masquée dans le journal ffmpeg.

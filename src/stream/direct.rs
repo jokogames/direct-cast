@@ -1,6 +1,10 @@
-//! Streaming without any other program: the encoders of Windows, and our own RTMP.
+//! Streaming and recording without any other program: the encoders of Windows, our own RTMP and
+//! our own MP4.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, RwLock};
@@ -11,6 +15,7 @@ use anyhow::{Context, Result};
 use super::{StreamSettings, StreamStats};
 use crate::audio::{self, Audio};
 use crate::media::Media;
+use crate::mp4::Mp4;
 use crate::native::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder};
 use crate::rtmp::{Publisher, Value};
 use crate::scene::{Renderer, SceneCollection};
@@ -21,6 +26,8 @@ use crate::{h264, rtmp};
 const WAITING: usize = 512;
 /// When one of picture and sound is this many pieces ahead, the other is not coming.
 const AHEAD: usize = 90;
+
+const DISK: &str = "écriture de l'enregistrement";
 
 enum Piece {
     Video(Encoded),
@@ -39,10 +46,7 @@ pub struct Show<'a> {
 
 /// Streams until stopped, or until something breaks.
 pub fn run(settings: &StreamSettings, show: &Show<'_>) -> Result<()> {
-    let publisher = Publisher::connect(&settings.url)?;
-    show.stats.push_log("RTMP: connected".into());
-    publisher.metadata(description(settings))?;
-    publisher.audio(0, h264::sound_header(&AAC_CONFIG))?;
+    let out = Output::open(settings, show.stats)?;
 
     let start = Instant::now();
     let (pieces, queue) = sync_channel(WAITING);
@@ -57,7 +61,7 @@ pub fn run(settings: &StreamSettings, show: &Show<'_>) -> Result<()> {
         };
         let sound = pieces.clone();
         let sound = s.spawn(move || ending(listen(show, start, &sound, over)));
-        let sender = s.spawn(move || ending(send(&publisher, &queue)));
+        let sender = s.spawn(move || ending(send(out, &queue)));
         let video = ending(film(settings, show, start, &pieces, over));
         drop(pieces);
         let joined = |r: std::thread::Result<Result<()>>| {
@@ -108,6 +112,7 @@ fn film(
     let at = |n: u64| Duration::from_nanos(n * 1_000_000_000 / u64::from(fps));
     let mut picture = Arc::new(Vec::new());
     let mut rendered = None;
+    let mut moved = false;
     // Opening the encoder took a while: start from the present.
     let mut n = frame_at(start.elapsed(), fps) + 1;
     let mut sent = 0;
@@ -115,15 +120,20 @@ fn film(
         std::thread::sleep(at(n).saturating_sub(start.elapsed()));
         {
             let scenes = read(show.scenes);
-            let scene = scenes.active_scene();
-            // Captures change on their own: a live scene is composed every time.
-            if rendered != Some(scenes.revision) || scene.is_live() {
+            // Captures and transitions change on their own, and end with one last picture.
+            let moves = scenes.is_moving();
+            if rendered != Some(scenes.revision) || moves || moved {
                 let picture = Arc::make_mut(&mut picture);
-                show.renderer.render(scene, canvas, show.media, picture);
+                show.renderer.show(&scenes, canvas, show.media, picture);
                 rendered = Some(scenes.revision);
             }
+            moved = moves;
         }
-        for piece in encoder.encode(&picture, at(n))? {
+        for mut piece in encoder.encode(&picture, at(n))? {
+            // The one that opened the encoder: right before the first real one.
+            if piece.time.is_zero() {
+                piece.time = at(n - 1);
+            }
             if out.send(Piece::Video(piece)).is_err() {
                 return Ok(()); // the sender ended, and says why
             }
@@ -153,11 +163,11 @@ fn listen(
     over: &impl Fn() -> bool,
 ) -> Result<()> {
     let mut encoder = SoundEncoder::new().context("Windows ne sait pas compresser le son")?;
-    let mut given = 0;
+    let (mut given, mut listener) = (0, audio::Listener::default());
     while !over() {
         let due = (start.elapsed().as_secs_f64() * audio::RATE as f64) as usize;
-        let inputs = read(show.scenes).active_scene().audio_inputs();
-        let mix = show.audio.mix(&inputs, due - given);
+        let inputs = read(show.scenes).audio_inputs();
+        let mix = show.audio.mix(&mut listener, &inputs, due - given);
         given = due;
         for piece in encoder.encode(&mix)? {
             if out.send(Piece::Audio(piece)).is_err() {
@@ -169,20 +179,86 @@ fn listen(
     Ok(())
 }
 
-/// Sends pictures and sound in the order of time, whichever is ready first.
-fn send(publisher: &Publisher, queue: &Receiver<Piece>) -> Result<()> {
+/// Where pictures and sound go.
+enum Output {
+    Twitch {
+        publisher: Publisher,
+        /// What decoders need first, as last sent.
+        header: Option<Vec<u8>>,
+    },
+    File {
+        mp4: Box<Mp4<BufWriter<File>>>,
+        path: PathBuf,
+    },
+}
+
+impl Output {
+    fn open(settings: &StreamSettings, stats: &StreamStats) -> Result<Self> {
+        if let Some(path) = &settings.file {
+            let file = File::create_new(path)
+                .with_context(|| format!("écriture de {}", path.display()))?;
+            stats.push_log(format!("MP4: {}", path.display()));
+            let size = (settings.canvas.width, settings.canvas.height);
+            let mp4 = Mp4::new(BufWriter::new(file), size, settings.fps, AAC_CONFIG);
+            return Ok(Self::File {
+                mp4: Box::new(mp4),
+                path: path.clone(),
+            });
+        }
+        let publisher = Publisher::connect(&settings.url)?;
+        stats.push_log("RTMP: connected".into());
+        publisher.metadata(description(settings))?;
+        publisher.audio(0, h264::sound_header(&AAC_CONFIG))?;
+        Ok(Self::Twitch {
+            publisher,
+            header: None,
+        })
+    }
+
+    fn give(&mut self, piece: &Piece) -> Result<()> {
+        match (self, piece) {
+            (Self::Twitch { publisher, header }, Piece::Video(p)) => {
+                send_picture(publisher, p, header)
+            }
+            (Self::Twitch { publisher, .. }, Piece::Audio(p)) => {
+                publisher.audio(millis(p.time), h264::sound(&p.data))
+            }
+            (Self::File { mp4, .. }, Piece::Video(p)) => mp4.picture(p.time, &p.data).context(DISK),
+            (Self::File { mp4, .. }, Piece::Audio(p)) => {
+                mp4.sound(p.time, &p.data);
+                Ok(())
+            }
+        }
+    }
+
+    fn end(self) -> Result<()> {
+        if let Self::File { mp4, path } = self
+            && !mp4.finish().context(DISK)?
+        {
+            // Not one picture: nothing worth keeping.
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+}
+
+/// Hands over pictures and sound in the order of time, whichever is ready first.
+fn send(mut out: Output, queue: &Receiver<Piece>) -> Result<()> {
+    let given = give_all(&mut out, queue);
+    // A recording that broke is still ended as well as it can be.
+    let ended = out.end();
+    given.and(ended)
+}
+
+fn give_all(out: &mut Output, queue: &Receiver<Piece>) -> Result<()> {
     let (mut video, mut sound) = (VecDeque::new(), VecDeque::new());
-    let mut header = None;
     for piece in queue {
         match piece {
             Piece::Video(p) => video.push_back(p),
             Piece::Audio(p) => sound.push_back(p),
         }
         while let Some(piece) = next(&mut video, &mut sound) {
-            match piece {
-                Piece::Video(p) => send_picture(publisher, &p, &mut header)?,
-                Piece::Audio(p) => publisher.audio(millis(p.time), h264::sound(&p.data))?,
-            }
+            out.give(&piece)?;
         }
     }
     Ok(())
@@ -311,12 +387,24 @@ mod tests {
     #[test]
     #[ignore]
     fn to_a_local_server() {
-        use crate::scene::{CaptureDevice, Source, SourceKind};
         let url = std::env::var("DIRECT_CAST_RTMP").unwrap();
         assert!(
             url.starts_with("rtmp://127.0.0.1:"),
             "only to this computer"
         );
+        film_the_pattern(url, None);
+    }
+
+    /// Records the test pattern for 6 s to DIRECT_CAST_MP4, a file that does not exist yet.
+    #[test]
+    #[ignore]
+    fn to_a_file() {
+        let path = std::env::var("DIRECT_CAST_MP4").unwrap();
+        film_the_pattern(String::new(), Some(path.into()));
+    }
+
+    fn film_the_pattern(url: String, file: Option<PathBuf>) {
+        use crate::scene::{CaptureDevice, Source, SourceKind};
         let mut scenes = SceneCollection::with_test_scene();
         let canvas = scenes.canvas;
         let kind = SourceKind::Capture {
@@ -333,6 +421,7 @@ mod tests {
             canvas,
             fps: 60,
             url,
+            file,
         };
         let scenes = Arc::new(RwLock::new(scenes));
         let mut stream =

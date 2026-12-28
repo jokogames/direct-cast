@@ -221,13 +221,15 @@ fn bigger(url: &str) -> String {
         .replace("-52x72.", "-104x144.")
 }
 
-fn data<T: serde::de::DeserializeOwned>(resp: reqwest::blocking::Response) -> Result<Vec<T>> {
+pub(super) fn data<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+) -> Result<Vec<T>> {
     let resp = succeeded(resp)?;
     Ok(resp.json::<List<T>>()?.data)
 }
 
 /// The answer, or why Twitch refused, in its words.
-fn succeeded(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
+pub(super) fn succeeded(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);

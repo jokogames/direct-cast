@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 
-use super::{Align, Canvas, Fit, Frame, FrameSource, Scene, Source, SourceKind, TextStyle};
+use super::{
+    Align, Canvas, Fit, Frame, FrameSource, Scene, SceneCollection, Source, SourceKind, TextStyle,
+    Transition,
+};
 use crate::sync::lock;
 
 /// The largest rectangle of `frame`'s proportions fitting in the box centered on (cx, cy):
@@ -87,6 +90,25 @@ pub struct Renderer {
     texts: Mutex<Vec<(TextKey, Arc<Frame>)>>,
 }
 
+/// Mixes `old` into the picture, `at` being how much of the new one is seen.
+fn fade(new: &mut [u8], old: &[u8], at: f32) {
+    let at = (at * 256.0) as u32;
+    for (n, o) in new.iter_mut().zip(old) {
+        *n = ((u32::from(*n) * at + u32::from(*o) * (256 - at)) >> 8) as u8;
+    }
+}
+
+/// The new picture pushes the old one out to the left.
+fn slide(new: &mut [u8], old: &[u8], width: usize, at: f32) {
+    let seen = ((width as f32 * at) as usize).min(width) * 4;
+    let hidden = width * 4 - seen;
+    let rows = new.chunks_exact_mut(width * 4);
+    for (new, old) in rows.zip(old.chunks_exact(width * 4)) {
+        new.copy_within(..seen, hidden);
+        new[..hidden].copy_from_slice(&old[seen..]);
+    }
+}
+
 impl Renderer {
     pub fn new() -> anyhow::Result<Self> {
         let candidates = [
@@ -105,6 +127,25 @@ impl Renderer {
                 texts: Mutex::default(),
             })
             .ok_or_else(|| anyhow::anyhow!("aucune police système trouvée (Segoe UI / Arial)"))
+    }
+
+    /// Composes what is on now into `buf`: the active scene, or the way to it.
+    pub fn show(
+        &self,
+        scenes: &SceneCollection,
+        canvas: Canvas,
+        frames: &dyn FrameSource,
+        buf: &mut Vec<u8>,
+    ) {
+        self.render(scenes.active_scene(), canvas, frames, buf);
+        if let Some((from, at)) = scenes.turning() {
+            let mut old = Vec::new();
+            self.render(from, canvas, frames, &mut old);
+            match scenes.transition {
+                Transition::Slide => slide(buf, &old, canvas.width as usize, at),
+                _ => fade(buf, &old, at),
+            }
+        }
     }
 
     /// Composes `scene` into `buf` as RGBA, the size of `canvas`.
@@ -491,5 +532,25 @@ fn blit(buf: &mut [u8], canvas: Canvas, frame: &Frame, src: &Source) {
             let px = shade(u, v, pixel(column(u), line(v)));
             put(&mut buf[(y * cw + x) as usize * 4..][..4], px);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_give_way_to_each_other() {
+        let new = [[10u8; 4], [20; 4]].concat();
+        let old = [[110u8; 4], [120; 4]].concat();
+        let mut half = new.clone();
+        fade(&mut half, &old, 0.5);
+        assert_eq!(half, [[60; 4], [70; 4]].concat());
+        let mut half = new.clone();
+        slide(&mut half, &old, 2, 0.5);
+        assert_eq!(half, [[120; 4], [10; 4]].concat());
+        let mut start = new;
+        slide(&mut start, &old, 2, 0.0);
+        assert_eq!(start, old);
     }
 }

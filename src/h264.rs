@@ -7,6 +7,9 @@ const SEQUENCE: u8 = 7;
 const PICTURE: u8 = 8;
 const DELIMITER: u8 = 9;
 
+/// What FLV puts before a picture and before a header. The rest is what MP4 holds too.
+pub const PREFIX: usize = 5;
+
 /// Turns an RGBA picture `width` wide into NV12: brightness for each pixel, then colour for each
 /// square of four. BT.709, as HD video.
 pub fn to_nv12(rgba: &[u8], width: usize, nv12: &mut [u8]) {

@@ -5,8 +5,11 @@
 mod draw;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+
+use crate::hotkeys::Combo;
 
 pub use draw::{Renderer, fit_in_box, place};
 
@@ -271,6 +274,9 @@ pub struct Scene {
     /// The infos the stream takes while this scene is on, by the name of their preset.
     #[serde(default)]
     pub preset: Option<String>,
+    /// Goes to this scene from any program.
+    #[serde(default)]
+    pub hotkey: Option<Combo>,
     pub sources: Vec<Source>,
 }
 
@@ -282,6 +288,7 @@ impl Scene {
             background_bottom: None,
             background_image: String::new(),
             preset: None,
+            hotkey: None,
             sources: Vec::new(),
         }
     }
@@ -308,6 +315,19 @@ impl Scene {
     }
 }
 
+/// How a scene gives way to the next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transition {
+    Cut,
+    #[default]
+    Fade,
+    Slide,
+}
+
+fn transition_ms() -> u32 {
+    300
+}
+
 /// `revision` is bumped on every edit so consumers only recompose when needed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneCollection {
@@ -315,6 +335,13 @@ pub struct SceneCollection {
     pub active: usize,
     /// The canvas the positions and sizes are expressed in.
     pub canvas: Canvas,
+    #[serde(default)]
+    pub transition: Transition,
+    #[serde(default = "transition_ms")]
+    pub transition_ms: u32,
+    /// The scene being left, and since when.
+    #[serde(skip)]
+    pub leaving: Option<(usize, Instant)>,
     #[serde(skip)]
     pub revision: u64,
 }
@@ -333,6 +360,9 @@ impl SceneCollection {
             scenes: vec![scene],
             active: 0,
             canvas,
+            transition: Transition::default(),
+            transition_ms: transition_ms(),
+            leaving: None,
             revision: 1,
         }
     }
@@ -344,6 +374,45 @@ impl SceneCollection {
     pub fn active_scene_mut(&mut self) -> &mut Scene {
         let i = self.active.min(self.scenes.len() - 1);
         &mut self.scenes[i]
+    }
+
+    /// Shows another scene, with the transition; false when there is nothing to change.
+    pub fn go_to(&mut self, scene: usize) -> bool {
+        if scene >= self.scenes.len() || scene == self.active {
+            return false;
+        }
+        self.leaving = Some((self.active, Instant::now()));
+        self.active = scene;
+        self.revision += 1;
+        true
+    }
+
+    /// The scene being left and how far the next one is in, from 0 to 1.
+    pub fn turning(&self) -> Option<(&Scene, f32)> {
+        let (scene, since) = self.leaving?;
+        if self.transition == Transition::Cut || scene == self.active {
+            return None;
+        }
+        let at = since.elapsed().as_secs_f32() * 1000.0 / self.transition_ms.max(1) as f32;
+        // Slow at both ends.
+        let eased = at * at * (3.0 - 2.0 * at);
+        (at < 1.0).then_some((self.scenes.get(scene)?, eased))
+    }
+
+    /// Whether the picture changes on its own, without any edit.
+    pub fn is_moving(&self) -> bool {
+        self.active_scene().is_live() || self.turning().is_some()
+    }
+
+    /// What is heard, with volumes: sound goes from scene to scene like pictures.
+    pub fn audio_inputs(&self) -> Vec<(String, f32)> {
+        let mut inputs = self.active_scene().audio_inputs();
+        if let Some((from, at)) = self.turning() {
+            inputs.iter_mut().for_each(|(_, volume)| *volume *= at);
+            let leaving = from.audio_inputs().into_iter();
+            inputs.extend(leaving.map(|(name, volume)| (name, volume * (1.0 - at))));
+        }
+        inputs
     }
 
     /// Repairs what a hand-edited or old file could get wrong.
@@ -718,11 +787,37 @@ mod tests {
                 height: 0,
             },
             revision: 0,
+            ..SceneCollection::with_test_scene()
         }
         .sanitize();
         assert_eq!(sc.scenes.len(), 1);
         assert_eq!(sc.active, 0);
         assert_eq!(sc.canvas, Canvas::HD);
+    }
+
+    #[test]
+    fn scenes_give_way_to_each_other() {
+        let mut sc = SceneCollection::with_test_scene();
+        let sound = SourceKind::Audio {
+            device: "Micro".into(),
+            volume: 1.0,
+        };
+        let canvas = sc.canvas;
+        sc.scenes[0].sources.push(Source::new("m", sound, canvas));
+        sc.scenes.push(sc.scenes[0].clone());
+        sc.transition_ms = 1_000_000;
+        assert!(!sc.go_to(0) && !sc.go_to(2) && sc.turning().is_none());
+        assert!(sc.go_to(1) && sc.is_moving());
+        let (from, at) = sc.turning().unwrap();
+        assert!(from == &sc.scenes[0] && at < 0.1);
+        let volume: f32 = sc.audio_inputs().iter().map(|(_, v)| v).sum();
+        assert!((volume - 1.0).abs() < 1e-3, "as loud all along: {volume}");
+        sc.transition = Transition::Cut;
+        assert!(!sc.is_moving());
+        sc.transition = Transition::Fade;
+        sc.transition_ms = 0;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!sc.is_moving(), "it ends");
     }
 
     #[test]

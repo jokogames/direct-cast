@@ -187,6 +187,13 @@ fn help() -> [(&'static str, Vec<(String, &'static str)>); 3] {
         line(&format!("Ctrl+Y, Ctrl+{shift}+Z"), t("Redo", "Rétablir")),
         line("Ctrl+1 … 9", t("Go to that scene", "Aller à cette scène")),
         line("F1", t("This list", "Cette liste")),
+        line(
+            t("Global", "Globaux"),
+            t(
+                "Keys that work during a game: Settings, Global shortcuts",
+                "Touches qui marchent pendant un jeu : Réglages, Raccourcis globaux",
+            ),
+        ),
     ];
     [
         (t("Mouse", "Souris"), mouse),
@@ -617,6 +624,10 @@ impl DirectCastApp {
 
     /// The keys that work anywhere in the window, unless one is being typed in a field.
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
+        // The next keys are to be a shortcut, not to act.
+        if self.capturing.is_some() {
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
             self.show_shortcuts = !self.show_shortcuts;
         }
@@ -697,9 +708,7 @@ impl DirectCastApp {
             Key::Num9,
         ];
         for (i, key) in digits.into_iter().enumerate() {
-            if pressed(Modifiers::COMMAND, key) && i < sc.scenes.len() && i != sc.active {
-                sc.active = i;
-                sc.revision += 1;
+            if pressed(Modifiers::COMMAND, key) && sc.go_to(i) {
                 *selected = 0;
             }
         }
