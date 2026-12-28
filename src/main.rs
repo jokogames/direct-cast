@@ -7,6 +7,7 @@ mod media;
 mod scene;
 mod stream;
 mod sync;
+mod theme;
 mod twitch;
 mod update;
 

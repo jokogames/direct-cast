@@ -3,7 +3,9 @@
 | Module | Rôle |
 |---|---|
 | `main.rs` | Ouvre la fenêtre eframe. |
-| `app.rs` | Interface : barre du haut (compte), scènes et sources à gauche, diffusion à droite, aperçu au centre, journal ffmpeg en bas. |
+| `app.rs` | État de l'application et ce que lancent les boutons. |
+| `app/views.rs` | Ce qui est à l'écran : compte en haut, scènes et sources à gauche, source choisie et réglages à droite, aperçu au centre, gros bouton et état du direct en bas. |
+| `theme.rs` | Thème sombre aux couleurs du logo, police d'icônes (Phosphor), éléments communs. |
 | `scene.rs` | Modèle (`SceneCollection` > `Scene` > `Source`) et compositeur CPU (`Renderer`) qui produit une image RGBA à la taille du canevas (`Canvas`). |
 | `media.rs` | Pixels des sources raster : images décodées une fois et gardées, captures (écran, fenêtre, webcam, mire) filmées chacune par un processus ffmpeg ; liste des périphériques DirectShow. |
 | `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, y ouvre et mixe les entrées audio, lit son journal. |

@@ -16,3 +16,6 @@ Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Ari
 CI et publication : voir [deploy.md](deploy.md).
 
 Règles du dépôt : code, commentaires et commits en anglais ; textes de l'interface en français ; pas de `unwrap()`/`expect()` hors tests ; pas d'`unsafe`.
+
+## Voir l'interface sans l'ouvrir
+Le test `the_window_is_laid_out` dessine toute la fenêtre sans écran. Avec la variable `DIRECT_CAST_SHOTS` (un dossier existant), il y écrit des images PNG de l'interface ; il faut alors une carte graphique.

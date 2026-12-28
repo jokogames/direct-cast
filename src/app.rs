@@ -1,4 +1,6 @@
-//! Main window.
+//! The app's state, and what the buttons of the window start. The views are in `views`.
+
+mod views;
 
 use crate::lang::t;
 use std::path::PathBuf;
@@ -9,17 +11,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{self, Config, Encoder, FPS_CHOICES};
+use crate::config::{self, Config};
 use crate::media::{self, Devices, Media};
-use crate::scene::{
-    Canvas, CaptureDevice, Renderer, Scene, SceneCollection, Source, SourceKind, fit_in_box,
-};
+use crate::scene::{Canvas, Renderer, SceneCollection, Source, SourceKind, fit_in_box};
 use crate::stream::{self, Stream, StreamSettings};
 use crate::sync::{lock, read, write};
+use crate::theme;
 use crate::twitch::{self, Account, DeviceCode, Tokens};
-
-const WARN: egui::Color32 = egui::Color32::from_rgb(235, 120, 52);
-const LIVE: egui::Color32 = egui::Color32::from_rgb(235, 64, 52);
 
 /// Login messages carry the attempt number so a cancelled attempt cannot sign in later.
 enum Msg {
@@ -66,6 +64,9 @@ pub struct DirectCastApp {
     stream_error: Option<String>,
     stream_notice: Option<String>,
     show_log: bool,
+    show_login: bool,
+    /// Whether settings and scenes are written to disk (not in tests).
+    persist: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -78,20 +79,6 @@ fn needs_client_id(known: &str) -> bool {
 
 /// The preview is redrawn at most this often while captures run.
 const PREVIEW_PERIOD: Duration = Duration::from_millis(33);
-
-fn kind_label(kind: &SourceKind) -> &'static str {
-    match kind {
-        SourceKind::Text { .. } => t("text", "texte"),
-        SourceKind::Image { .. } => "image",
-        SourceKind::Capture { device } => match device {
-            CaptureDevice::Screen { .. } => t("screen", "écran"),
-            CaptureDevice::Window { .. } => t("window", "fenêtre"),
-            CaptureDevice::Webcam { .. } => "webcam",
-            CaptureDevice::TestPattern => t("test pattern", "mire"),
-        },
-        SourceKind::Audio { .. } => "audio",
-    }
-}
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path)
@@ -163,16 +150,26 @@ fn fit_canvas(avail: egui::Vec2, canvas: Canvas) -> egui::Vec2 {
 
 impl DirectCastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let mut app = Self::with(&cc.egui_ctx, Config::load(), config::load_scenes());
+        app.persist = true;
+        app.ffmpeg = stream::find_ffmpeg(&app.config.ffmpeg_path);
+        app.refresh_devices();
+        app.restore_session();
+        app
+    }
+
+    /// The app with these settings and scenes, touching neither the disk nor the network.
+    fn with(ctx: &egui::Context, config: Config, scenes: SceneCollection) -> Self {
         let (tx, rx) = channel();
-        let config = Config::load();
         let renderer = Renderer::new();
-        let mut app = Self {
+        Self {
             client_id_input: config.twitch_client_id.clone(),
             config,
-            auth: Auth::Checking,
+            auth: Auth::LoggedOut,
             auth_error: None,
             login_attempt: 0,
-            scenes: Arc::new(RwLock::new(config::load_scenes())),
+            scenes: Arc::new(RwLock::new(scenes)),
             media: Arc::default(),
             ffmpeg: None,
             devices: Devices::default(),
@@ -191,14 +188,12 @@ impl DirectCastApp {
             stream_notice: None,
             renderer: renderer.ok(),
             show_log: false,
+            show_login: false,
+            persist: false,
             tx,
             rx,
-            ctx: cc.egui_ctx.clone(),
-        };
-        app.ffmpeg = stream::find_ffmpeg(&app.config.ffmpeg_path);
-        app.refresh_devices();
-        app.restore_session();
-        app
+            ctx: ctx.clone(),
+        }
     }
 
     fn refresh_devices(&mut self) {
@@ -210,7 +205,7 @@ impl DirectCastApp {
     /// Writes the scenes a second after the last change, not at every keystroke.
     fn save_scenes_when_idle(&mut self, force: bool) {
         let sc = read(&self.scenes);
-        if sc.revision == self.saved_rev {
+        if !self.persist || sc.revision == self.saved_rev {
             return;
         }
         if self.seen_rev != sc.revision {
@@ -369,7 +364,9 @@ impl DirectCastApp {
     }
 
     fn save_config(&mut self) {
-        if let Err(e) = self.config.save() {
+        if self.persist
+            && let Err(e) = self.config.save()
+        {
             self.stream_error = Some(format!("{e:#}"));
         }
     }
@@ -483,6 +480,12 @@ impl DirectCastApp {
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+        if self.stream.is_some() {
+            // On air: the whole picture is outlined in red.
+            let red = egui::Stroke::new(3.0, theme::LIVE);
+            ui.painter()
+                .rect_stroke(rect, 4.0, red, egui::StrokeKind::Outside);
+        }
         let scale = rect.width() / canvas.width as f32;
         let to_canvas = |p: egui::Pos2| ((p - rect.min) / scale).to_pos2();
         let media = self.media.clone();
@@ -537,597 +540,10 @@ impl DirectCastApp {
             ui.painter().rect_stroke(
                 r.intersect(rect),
                 0.0,
-                egui::Stroke::new(1.5, LIVE),
+                egui::Stroke::new(2.0, theme::ACCENT_HOVER),
                 egui::StrokeKind::Outside,
             );
         }
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let mut logout = false;
-        ui.horizontal(|ui| {
-            ui.heading("Direct Cast");
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match &self.auth {
-                    Auth::LoggedIn { account, .. } => {
-                        logout = ui.button(t("Log out", "Se déconnecter")).clicked();
-                        ui.label(format!(
-                            "{} {}",
-                            t("Connected:", "Connecté :"),
-                            account.login
-                        ));
-                    }
-                    Auth::Checking => {
-                        ui.spinner();
-                    }
-                    _ => {
-                        ui.label(t("Not connected", "Non connecté"));
-                    }
-                },
-            );
-        });
-        if logout {
-            self.logout();
-        }
-    }
-
-    fn scenes_panel(&mut self, ui: &mut egui::Ui) {
-        let scenes = self.scenes.clone();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut sc = write(&scenes);
-            let mut changed = false;
-            ui.heading(t("Scenes", "Scènes"));
-            let active = sc.active;
-            for i in 0..sc.scenes.len() {
-                if ui
-                    .selectable_label(i == active, &sc.scenes[i].name)
-                    .clicked()
-                    && i != active
-                {
-                    sc.active = i;
-                    self.selected_source = 0;
-                    changed = true;
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .button("＋")
-                    .on_hover_text(t("New scene", "Nouvelle scène"))
-                    .clicked()
-                {
-                    let name = sc.fresh_name("Scène");
-                    sc.scenes.push(Scene::empty(name));
-                    sc.active = sc.scenes.len() - 1;
-                    self.selected_source = 0;
-                    changed = true;
-                }
-                if ui.button(t("Duplicate", "Dupliquer")).clicked() {
-                    let mut copy = sc.active_scene().clone();
-                    copy.name = sc.fresh_name(&format!("{} {}", copy.name, t("copy", "copie")));
-                    let at = sc.active + 1;
-                    sc.scenes.insert(at, copy);
-                    sc.active = at;
-                    changed = true;
-                }
-                let can_delete = sc.scenes.len() > 1;
-                if ui
-                    .add_enabled(can_delete, egui::Button::new(t("Delete", "Supprimer")))
-                    .clicked()
-                {
-                    let at = sc.active;
-                    sc.scenes.remove(at);
-                    sc.active = at.min(sc.scenes.len() - 1);
-                    self.selected_source = 0;
-                    changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(t("Name", "Nom"));
-                changed |= ui
-                    .text_edit_singleline(&mut sc.active_scene_mut().name)
-                    .changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(t("Background", "Fond"));
-                changed |= ui
-                    .color_edit_button_srgba_unmultiplied(&mut sc.active_scene_mut().background)
-                    .changed();
-            });
-
-            ui.separator();
-            ui.heading("Sources");
-            ui.small(t(
-                "Drawn from top to bottom: the last one is in front.",
-                "Dessinées de haut en bas : la dernière passe devant.",
-            ));
-            let canvas = sc.canvas;
-            let scene = sc.active_scene_mut();
-            for (i, src) in scene.sources.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut src.visible, "").changed();
-                    let label = format!("{} · {}", src.name, kind_label(&src.kind));
-                    if ui
-                        .selectable_label(i == self.selected_source, label)
-                        .clicked()
-                    {
-                        self.selected_source = i;
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.menu_button(t("＋ Add", "＋ Ajouter"), |ui| {
-                    let mut add = |src: Source| {
-                        scene.sources.push(src);
-                        self.selected_source = scene.sources.len() - 1;
-                        changed = true;
-                    };
-                    if ui.button(t("Text", "Texte")).clicked() {
-                        add(Source::text("Texte", canvas));
-                    }
-                    if ui.button(t("Image…", "Image…")).clicked() {
-                        let path = pick_image().unwrap_or_default();
-                        add(Source::new("Image", SourceKind::Image { path }, canvas));
-                    }
-                    let captures = [
-                        CaptureDevice::Screen { region: None },
-                        CaptureDevice::Window {
-                            title: String::new(),
-                        },
-                        CaptureDevice::Webcam {
-                            name: self.devices.video.first().cloned().unwrap_or_default(),
-                        },
-                        CaptureDevice::TestPattern,
-                    ];
-                    for device in captures {
-                        if ui.button(device.label()).clicked() {
-                            let name = device.label();
-                            add(Source::new(name, SourceKind::Capture { device }, canvas));
-                        }
-                    }
-                    if ui.button("Audio").clicked() {
-                        let device = self.devices.audio.first().cloned().unwrap_or_default();
-                        add(Source::new(
-                            "Audio",
-                            SourceKind::Audio {
-                                device,
-                                volume: 1.0,
-                            },
-                            canvas,
-                        ));
-                    }
-                });
-                let n = scene.sources.len();
-                let i = self.selected_source;
-                if ui
-                    .add_enabled(i > 0 && i < n, egui::Button::new("⏶"))
-                    .on_hover_text(t("Backward", "Vers l'arrière"))
-                    .clicked()
-                {
-                    scene.sources.swap(i, i - 1);
-                    self.selected_source -= 1;
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(i + 1 < n, egui::Button::new("⏷"))
-                    .on_hover_text(t("Forward", "Vers l'avant"))
-                    .clicked()
-                {
-                    scene.sources.swap(i, i + 1);
-                    self.selected_source += 1;
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(i < n, egui::Button::new(t("Delete", "Supprimer")))
-                    .clicked()
-                {
-                    scene.sources.remove(i);
-                    self.selected_source = i.saturating_sub(1);
-                    changed = true;
-                }
-            });
-            if let Some(src) = scene.sources.get_mut(self.selected_source) {
-                ui.separator();
-                changed |= self.source_properties(ui, src, canvas);
-            }
-            if changed {
-                sc.revision += 1;
-            }
-        });
-    }
-
-    /// The selected source's settings; true when something changed.
-    fn source_properties(&mut self, ui: &mut egui::Ui, src: &mut Source, canvas: Canvas) -> bool {
-        let mut changed = false;
-        ui.label(egui::RichText::new(t("Properties", "Propriétés")).strong());
-        ui.horizontal(|ui| {
-            ui.label(t("Name", "Nom"));
-            changed |= ui.text_edit_singleline(&mut src.name).changed();
-        });
-        match &mut src.kind {
-            SourceKind::Text { text, size, color } => {
-                ui.label(t("Text", "Texte"));
-                changed |= ui.text_edit_singleline(text).changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(size, 12.0..=canvas.height as f32 * 0.6)
-                            .text(t("Size", "Taille")),
-                    )
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label(t("Color", "Couleur"));
-                    changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
-                });
-            }
-            SourceKind::Image { path } => {
-                ui.label(if path.is_empty() {
-                    t("No file", "Aucun fichier").to_owned()
-                } else {
-                    file_name(path)
-                })
-                .on_hover_text(path.as_str());
-                ui.horizontal(|ui| {
-                    if ui.button(t("Choose…", "Choisir…")).clicked()
-                        && let Some(p) = pick_image()
-                    {
-                        *path = p;
-                        changed = true;
-                    }
-                    if ui.button(t("Reload", "Recharger")).clicked() {
-                        self.media.reload_image(path);
-                        changed = true;
-                    }
-                });
-                if let Some(e) = self.media.image_error(path) {
-                    ui.colored_label(WARN, e);
-                }
-            }
-            SourceKind::Capture { device } => {
-                changed |= self.capture_properties(ui, device);
-                if let Some(e) = self.media.capture_error(device) {
-                    ui.colored_label(WARN, e);
-                    if ui
-                        .button(t("Restart the capture", "Relancer la capture"))
-                        .clicked()
-                    {
-                        self.media.restart_capture(device);
-                    }
-                }
-            }
-            SourceKind::Audio { device, volume } => {
-                changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
-                changed |= ui
-                    .add(egui::Slider::new(volume, 0.0..=2.0).text("Volume"))
-                    .changed();
-                ui.small(
-                    t("Mixed into the stream when it starts, if it is visible in the active scene.", "Mixée dans le stream à son démarrage, si elle est visible dans la scène active."),
-                );
-                if ui
-                    .small_button(t("Refresh the list", "Actualiser la liste"))
-                    .clicked()
-                {
-                    self.refresh_devices();
-                }
-                return changed;
-            }
-        }
-        if src.kind.is_raster() {
-            let (w, h) = (canvas.width as f32, canvas.height as f32);
-            changed |= ui
-                .add(egui::Slider::new(&mut src.width, 16.0..=w * 2.0).text(t("Width", "Largeur")))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut src.height, 16.0..=h * 2.0).text(t("Height", "Hauteur")),
-                )
-                .changed();
-            if ui.button(t("Full frame", "Plein cadre")).clicked() {
-                (src.x, src.y, src.width, src.height) = (w / 2.0, h / 2.0, w, h);
-                changed = true;
-            }
-        }
-        changed |= ui
-            .add(egui::Slider::new(&mut src.x, 0.0..=canvas.width as f32).text("X"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut src.y, 0.0..=canvas.height as f32).text("Y"))
-            .changed();
-        ui.small(t(
-            "Tip: drag the source in the preview.",
-            "Astuce : fais glisser la source dans l'aperçu.",
-        ));
-        changed
-    }
-
-    fn capture_properties(&mut self, ui: &mut egui::Ui, device: &mut CaptureDevice) -> bool {
-        let mut changed = false;
-        match device {
-            CaptureDevice::Screen { region } => {
-                let mut zone = region.is_some();
-                if ui
-                    .checkbox(&mut zone, t("Only an area", "Seulement une zone"))
-                    .changed()
-                {
-                    *region = zone.then_some([0, 0, 1280, 720]);
-                    changed = true;
-                }
-                if let Some(r) = region {
-                    ui.horizontal(|ui| {
-                        for (label, v, min) in [("x", 0, i32::MIN), ("y", 1, i32::MIN)] {
-                            ui.label(label);
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut r[v]).range(min..=16384))
-                                .changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for (label, v) in [("l", 2), ("h", 3)] {
-                            ui.label(label);
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut r[v]).range(16..=16384))
-                                .changed();
-                        }
-                    });
-                }
-            }
-            CaptureDevice::Window { title } => {
-                ui.label(t("Exact window title", "Titre exact de la fenêtre"));
-                // Applied when the field is left, so ffmpeg is not restarted at every key.
-                let id = ui.make_persistent_id("window-title");
-                let mut buf = ui
-                    .data_mut(|d| d.get_temp::<String>(id))
-                    .unwrap_or_else(|| title.clone());
-                let r = ui.text_edit_singleline(&mut buf);
-                if r.lost_focus() && buf != *title {
-                    *title = buf.clone();
-                    changed = true;
-                }
-                if r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(id, buf));
-                } else {
-                    ui.data_mut(|d| d.remove::<String>(id));
-                }
-            }
-            CaptureDevice::Webcam { name } => {
-                changed |= device_combo(ui, t("Camera", "Caméra"), name, &self.devices.video);
-                if ui
-                    .small_button(t("Refresh the list", "Actualiser la liste"))
-                    .clicked()
-                {
-                    self.refresh_devices();
-                }
-            }
-            CaptureDevice::TestPattern => {
-                ui.small(t(
-                    "A moving picture made by ffmpeg, to try things out.",
-                    "Une image animée produite par ffmpeg, pour essayer.",
-                ));
-            }
-        }
-        changed
-    }
-
-    fn controls_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t("Streaming", "Diffusion"));
-        let live = self.stream.is_some();
-        let logged = matches!(self.auth, Auth::LoggedIn { .. });
-        let mut save = false;
-
-        ui.add_enabled_ui(!live && !self.stream_starting, |ui| {
-            let current = read(&self.scenes).canvas;
-            let mut canvas = current;
-            egui::ComboBox::from_label(t("Resolution", "Résolution"))
-                .selected_text(canvas.label())
-                .show_ui(ui, |ui| {
-                    for c in Canvas::PRESETS {
-                        ui.selectable_value(&mut canvas, c, c.label());
-                    }
-                });
-            if canvas != current {
-                write(&self.scenes).set_canvas(canvas);
-            }
-            egui::ComboBox::from_label(t("Frames per second", "Images par seconde"))
-                .selected_text(self.config.fps.to_string())
-                .show_ui(ui, |ui| {
-                    for f in FPS_CHOICES {
-                        save |= ui
-                            .selectable_value(&mut self.config.fps, f, f.to_string())
-                            .changed();
-                    }
-                });
-            egui::ComboBox::from_label(t("Encoder", "Encodeur"))
-                .selected_text(self.config.encoder.label())
-                .show_ui(ui, |ui| {
-                    for e in [Encoder::Nvenc, Encoder::X264] {
-                        save |= ui
-                            .selectable_value(&mut self.config.encoder, e, e.label())
-                            .changed();
-                    }
-                });
-            save |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.video_bitrate_kbps, 1000..=8000)
-                        .text(t("Video bitrate (kb/s)", "Débit vidéo (kb/s)")),
-                )
-                .drag_stopped();
-        });
-        if save {
-            self.save_config();
-        }
-        ui.add_space(8.0);
-
-        let wide = egui::vec2(ui.available_width(), 36.0);
-        if live {
-            if ui
-                .add(egui::Button::new(t("Stop the stream", "Arrêter le stream")).min_size(wide))
-                .clicked()
-            {
-                self.stop_stream();
-            }
-        } else if self.stream_starting {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(t(
-                    "Getting the stream key…",
-                    "Récupération de la clé de stream…",
-                ));
-            });
-        } else {
-            let btn = egui::Button::new(t("Start the stream", "Démarrer le stream")).min_size(wide);
-            if ui.add_enabled(logged, btn).clicked() {
-                self.start_stream();
-            }
-            if !logged {
-                ui.small(t(
-                    "Log in to Twitch to stream.",
-                    "Connecte-toi à Twitch pour diffuser.",
-                ));
-            }
-        }
-
-        if let Some(s) = &self.stream {
-            let secs = s.started.elapsed().as_secs();
-            let frames = s.stats.frames.load(Ordering::Relaxed);
-            ui.colored_label(LIVE, t("● LIVE", "● EN DIRECT"));
-            ui.label(format!(
-                "{} {:02}:{:02}:{:02}",
-                t("Duration:", "Durée :"),
-                secs / 3600,
-                secs / 60 % 60,
-                secs % 60
-            ));
-            ui.label(format!(
-                "{} {frames}",
-                t("Frames sent:", "Images envoyées :")
-            ));
-            ui.small(t(
-                "Switching scenes is instant; the audio stays the one from the start.",
-                "Changer de scène est immédiat ; l'audio reste celui du démarrage.",
-            ));
-        }
-        if let Some(n) = &self.stream_notice {
-            ui.small(n);
-        }
-        if let Some(e) = &self.stream_error {
-            ui.colored_label(WARN, e);
-        }
-        if let Auth::LoggedIn { account, .. } = &self.auth {
-            ui.add_space(8.0);
-            if ui
-                .button(t("See my channel on Twitch", "Voir ma chaîne sur Twitch"))
-                .clicked()
-            {
-                let _ = open::that(format!("https://www.twitch.tv/{}", account.login));
-            }
-        }
-        ui.add_space(8.0);
-        ui.checkbox(&mut self.show_log, t("ffmpeg log", "Journal ffmpeg"));
-    }
-
-    fn login_window(&mut self, ctx: &egui::Context) {
-        let mut start = false;
-        let mut cancel = false;
-        egui::Window::new(t("Twitch login", "Connexion à Twitch"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(380.0);
-                if let Auth::WaitingForUser(code) = &self.auth {
-                    ui.label(t(
-                        "A Twitch page opened in your browser.",
-                        "Une page Twitch s'est ouverte dans ton navigateur.",
-                    ));
-                    ui.label(t(
-                        "Check that the code shown is:",
-                        "Vérifie que le code affiché est bien :",
-                    ));
-                    ui.add_space(6.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(&code.user_code)
-                                .size(32.0)
-                                .monospace()
-                                .strong(),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(t(
-                            "Waiting for your approval…",
-                            "En attente de ta validation…",
-                        ));
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(t("Reopen the page", "Rouvrir la page")).clicked() {
-                            let _ = open::that(&code.verification_uri);
-                        }
-                        cancel = ui.button(t("Cancel", "Annuler")).clicked();
-                    });
-                } else {
-                    ui.label(t(
-                        "Connect your Twitch account to stream.",
-                        "Connecte ton compte Twitch pour pouvoir diffuser.",
-                    ));
-                    ui.add_space(6.0);
-                    let input = &mut self.client_id_input;
-                    let mut client_id_field = |ui: &mut egui::Ui| {
-                        ui.label(t(
-                            "Client ID of your Twitch application:",
-                            "Client ID de ton application Twitch :",
-                        ));
-                        ui.text_edit_singleline(input);
-                        ui.hyperlink_to(
-                            t("Twitch developer console", "Console développeur Twitch"),
-                            "https://dev.twitch.tv/console/apps",
-                        );
-                    };
-                    if needs_client_id(&self.config.twitch_client_id) {
-                        client_id_field(ui);
-                    } else {
-                        ui.collapsing(
-                            t(
-                                "Advanced: use another Twitch application",
-                                "Avancé : utiliser une autre application Twitch",
-                            ),
-                            client_id_field,
-                        );
-                    }
-                    ui.add_space(6.0);
-                    let ok = !self.client_id_input.trim().is_empty();
-                    start = ui
-                        .add_enabled(
-                            ok,
-                            egui::Button::new(t("Log in with Twitch", "Se connecter avec Twitch")),
-                        )
-                        .clicked();
-                    if let Some(e) = &self.auth_error {
-                        ui.colored_label(WARN, e);
-                    }
-                }
-            });
-        if start {
-            self.start_login();
-        }
-        if cancel {
-            self.cancel_login();
-        }
-    }
-
-    fn log_panel(&self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .show(ui, |ui| match &self.stream {
-                Some(s) => {
-                    for l in lock(&s.stats.log).iter() {
-                        ui.monospace(l);
-                    }
-                }
-                None => {
-                    ui.weak(t("No stream running.", "Aucun flux en cours."));
-                }
-            });
     }
 }
 
@@ -1148,24 +564,8 @@ impl eframe::App for DirectCastApp {
         self.save_scenes_when_idle(false);
         self.update_preview(&ctx);
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::left("scenes")
-            .default_size(240.0)
-            .show(ui, |ui| self.scenes_panel(ui));
-        egui::Panel::right("controls")
-            .default_size(260.0)
-            .show(ui, |ui| self.controls_panel(ui));
-        if self.show_log {
-            egui::Panel::bottom("log")
-                .default_size(140.0)
-                .resizable(true)
-                .show(ui, |ui| self.log_panel(ui));
-        }
-        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+        self.show(ui);
 
-        if !matches!(self.auth, Auth::LoggedIn { .. } | Auth::Checking) {
-            self.login_window(&ctx);
-        }
         if live {
             ctx.request_repaint_after(PREVIEW_PERIOD);
         } else if self.stream.is_some() {
@@ -1214,5 +614,52 @@ mod tests {
             fit_canvas(egui::vec2(300.0, -1.0), Canvas::HD),
             egui::Vec2::ZERO
         );
+    }
+
+    /// The whole window, laid out without a screen. With DIRECT_CAST_SHOTS set to a folder,
+    /// also writes what it looks like there (needs a GPU).
+    #[test]
+    fn the_window_is_laid_out() {
+        let shots = std::env::var_os("DIRECT_CAST_SHOTS").map(PathBuf::from);
+        let mut scenes = SceneCollection::with_test_scene();
+        let canvas = scenes.canvas;
+        scenes.scenes[0].name = "Jeu".into();
+        for name in ["Pause", "Discussion"] {
+            scenes.scenes.push(crate::scene::Scene::empty(name));
+        }
+        let mic = SourceKind::Audio {
+            device: "Micro".into(),
+            volume: 1.0,
+        };
+        scenes.scenes[0]
+            .sources
+            .push(Source::new("Micro", mic, canvas));
+        for (shot, size, login) in [
+            ("main", [1400.0, 820.0], false),
+            ("small", [960.0, 600.0], false),
+            ("login", [1400.0, 820.0], true),
+        ] {
+            let mut builder = egui_kittest::Harness::builder()
+                .with_size(size)
+                .with_context_setup(theme::apply);
+            if shots.is_some() {
+                builder = builder.wgpu();
+            }
+            let scenes = scenes.clone();
+            let mut app: Option<DirectCastApp> = None;
+            let mut harness = builder.build_ui(move |ui| {
+                let app = app.get_or_insert_with(|| {
+                    DirectCastApp::with(ui.ctx(), Config::default(), scenes.clone())
+                });
+                app.show_login = login;
+                app.update_preview(&ui.ctx().clone());
+                app.show(ui);
+            });
+            harness.run_steps(4);
+            if let Some(dir) = &shots {
+                let image = harness.render().expect("render");
+                image.save(dir.join(format!("{shot}.png"))).expect("write");
+            }
+        }
     }
 }
