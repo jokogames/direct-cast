@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +15,6 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use crate::scene::{Canvas, CaptureDevice, Frame, FrameSource, fit_in_box};
-use crate::stream::hidden;
 use crate::sync::lock;
 
 /// Images are decoded once and kept, scaled down to at most this many pixels a side.
@@ -296,115 +294,24 @@ pub struct Devices {
     pub windows: Vec<String>,
 }
 
-/// What there is to capture now. Audio inputs still come from ffmpeg (DirectShow).
-pub fn list_devices(ffmpeg: Option<&Path>) -> Devices {
+/// What there is to capture now.
+pub fn list_devices() -> Devices {
     #[cfg(windows)]
     {
         Devices {
             video: crate::native::webcams(),
-            audio: ffmpeg.map(dshow_audio).unwrap_or_default(),
+            audio: crate::native::microphones(),
             monitors: crate::native::monitors(),
             windows: crate::native::windows(),
         }
     }
     #[cfg(not(windows))]
-    {
-        let _ = ffmpeg;
-        Devices::default()
-    }
-}
-
-#[cfg(windows)]
-fn dshow_audio(ffmpeg: &Path) -> Vec<String> {
-    let listing = [
-        "-hide_banner",
-        "-list_devices",
-        "true",
-        "-f",
-        "dshow",
-        "-i",
-        "dummy",
-    ];
-    let out = hidden(Command::new(ffmpeg).args(listing))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output();
-    out.map(|o| parse_dshow_audio(&String::from_utf8_lossy(&o.stderr)))
-        .unwrap_or_default()
-}
-
-/// Reads `ffmpeg -list_devices true -f dshow -i dummy`, in both the old layout (sections headed
-/// "DirectShow video devices") and the new one (a "(video)" or "(audio)" tag on each line).
-fn parse_dshow_audio(text: &str) -> Vec<String> {
-    let mut audio: Vec<String> = Vec::new();
-    let mut section: Option<bool> = None; // Some(true) video, Some(false) audio
-    for line in text.lines() {
-        if line.contains("Alternative name") {
-            continue;
-        }
-        if line.contains("DirectShow video devices") {
-            section = Some(true);
-            continue;
-        }
-        if line.contains("DirectShow audio devices") {
-            section = Some(false);
-            continue;
-        }
-        let Some(start) = line.find('"') else {
-            continue;
-        };
-        let rest = &line[start + 1..];
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let name = rest[..end].to_owned();
-        let after = &rest[end + 1..];
-        let kind = if after.contains("(video)") {
-            Some(true)
-        } else if after.contains("(audio)") {
-            Some(false)
-        } else if after.contains("(none)") {
-            None
-        } else {
-            section
-        };
-        if kind == Some(false) && !audio.contains(&name) {
-            audio.push(name);
-        }
-    }
-    audio
+    Devices::default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dshow_listing_new_layout() {
-        let text = r#"
-[dshow @ 000001] "Integrated Camera" (video)
-[dshow @ 000001]   Alternative name "@device_pnp_\\?\usb#vid"
-[dshow @ 000001] "OBS Virtual Camera" (none)
-[dshow @ 000001] "Microphone (Realtek(R) Audio)" (audio)
-[dshow @ 000001]   Alternative name "@device_cm_{33D9A762}\wave_{1}"
-dummy: Immediate exit requested
-"#;
-        let audio = parse_dshow_audio(text);
-        assert_eq!(audio, vec!["Microphone (Realtek(R) Audio)"]);
-    }
-
-    #[test]
-    fn dshow_listing_old_layout() {
-        let text = r#"
-[dshow @ 0x1] DirectShow video devices (some may be both video and audio devices)
-[dshow @ 0x1]  "HD Webcam"
-[dshow @ 0x1]     Alternative name "@device_pnp_x"
-[dshow @ 0x1] DirectShow audio devices
-[dshow @ 0x1]  "Mixage stéréo (Realtek)"
-"#;
-        let audio = parse_dshow_audio(text);
-        assert_eq!(audio, vec!["Mixage stéréo (Realtek)"]);
-    }
 
     #[test]
     fn missing_image_reports_an_error_and_draws_nothing() {
@@ -481,7 +388,7 @@ dummy: Immediate exit requested
             monitor: String::new(),
         };
         let mut wanted = vec![screen];
-        let devices = list_devices(None);
+        let devices = list_devices();
         eprintln!("{devices:?}");
         if let Ok(title) = std::env::var("DIRECT_CAST_WINDOW") {
             wanted.push(CaptureDevice::Window { title });
@@ -505,7 +412,7 @@ dummy: Immediate exit requested
             }
             eprintln!("  {pictures} pictures in 3 s");
             let mut levels = [false; 256];
-            for px in last.rgba.chunks_exact(4) {
+            for px in last.rgba.as_chunks::<4>().0 {
                 levels[usize::from(px[1])] = true;
             }
             let levels = levels.iter().filter(|l| **l).count();

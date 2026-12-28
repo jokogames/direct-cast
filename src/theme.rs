@@ -89,7 +89,7 @@ pub const PANEL: Color32 = Color32::from_rgb(24, 29, 37);
 /// Cards on the panels.
 pub const CARD: Color32 = Color32::from_rgb(33, 39, 49);
 /// Text fields and lists, sunk in the cards.
-const FIELD: Color32 = Color32::from_rgb(16, 20, 26);
+pub const FIELD: Color32 = Color32::from_rgb(16, 20, 26);
 /// Every other row of a list.
 const STRIPE: Color32 = Color32::from_rgb(22, 27, 35);
 const CONTROL: Color32 = Color32::from_rgb(49, 58, 72);
@@ -97,7 +97,7 @@ const CONTROL_HOVER: Color32 = Color32::from_rgb(63, 74, 91);
 const LINE: Color32 = Color32::from_rgb(58, 68, 84);
 
 /// Barely rounded corners, the same everywhere.
-const RADIUS: CornerRadius = CornerRadius::same(2);
+pub const RADIUS: CornerRadius = CornerRadius::same(2);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -243,6 +243,8 @@ pub struct Row<'a> {
     pub dim: bool,
     /// Small buttons at the right end: icon, what a click does.
     pub actions: &'a [(&'a str, &'a str)],
+    /// How loud it is, for a sound: 1 is the loudest.
+    pub level: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,7 +323,42 @@ pub fn row(ui: &mut egui::Ui, row: Row<'_>) -> Option<RowClick> {
     let galley = ui.painter().layout_job(job);
     let at = egui::pos2(name.left(), name.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, ink);
+    if let Some(level) = row.level {
+        let line = Rect::from_x_y_ranges(
+            name.left()..=(right - 6.0).max(name.left()),
+            rect.bottom() - 6.0..=rect.bottom() - 3.0,
+        );
+        paint_level(ui.painter(), line, level);
+    }
     clicked
+}
+
+/// A meter as wide as the panel.
+pub fn meter(ui: &mut egui::Ui, level: f32) {
+    let size = Vec2::new(ui.available_width(), 8.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, t("Level", "Niveau"))
+    });
+    paint_level(ui.painter(), rect, level);
+}
+
+fn paint_level(p: &egui::Painter, rect: Rect, level: f32) {
+    let filled = meter_fill(level);
+    let color = match filled {
+        f if f > 0.95 => LIVE,
+        f if f > 0.8 => WARN,
+        _ => accent_light(),
+    };
+    p.rect_filled(rect, 0.0, STAGE);
+    let width = rect.width() * filled;
+    let bar = Rect::from_min_size(rect.min, Vec2::new(width, rect.height()));
+    p.rect_filled(bar, 0.0, color);
+}
+
+/// How much of a meter a level fills: ears hear ratios, so it goes from -60 dB to 0 dB.
+fn meter_fill(level: f32) -> f32 {
+    (1.0 + 20.0 * level.max(1e-6).log10() / 60.0).clamp(0.0, 1.0)
 }
 
 /// The logo's disc and waves.
@@ -341,5 +378,16 @@ pub fn logo(ui: &mut egui::Ui, side: f32) {
                 .collect();
             p.add(egui::Shape::line(arc, Stroke::new(36.0 * unit, color)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meters_go_by_decibels() {
+        assert_eq!((meter_fill(0.0), meter_fill(1.0)), (0.0, 1.0));
+        assert!((meter_fill(0.0316) - 0.5).abs() < 0.01);
     }
 }

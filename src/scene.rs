@@ -188,6 +188,8 @@ pub struct Look {
     /// Thickness of the border, in canvas pixels; none at zero.
     pub border: f32,
     pub border_color: [u8; 4],
+    /// How round the corners are: 1 makes a circle of a square.
+    pub rounding: f32,
 }
 
 impl Default for Look {
@@ -201,6 +203,7 @@ impl Default for Look {
             fit: Fit::Contain,
             border: 0.0,
             border_color: [255, 255, 255, 255],
+            rounding: 0.0,
         }
     }
 }
@@ -265,6 +268,9 @@ pub struct Scene {
     /// A picture filling the background; none when empty.
     #[serde(default)]
     pub background_image: String,
+    /// The infos the stream takes while this scene is on, by the name of their preset.
+    #[serde(default)]
+    pub preset: Option<String>,
     pub sources: Vec<Source>,
 }
 
@@ -275,6 +281,7 @@ impl Scene {
             background: [16, 16, 24, 255],
             background_bottom: None,
             background_image: String::new(),
+            preset: None,
             sources: Vec::new(),
         }
     }
@@ -366,6 +373,20 @@ impl SceneCollection {
             if let SourceKind::Capture { device } = &src.kind
                 && src.visible
                 && device.is_complete()
+                && !out.contains(device)
+            {
+                out.push(device.clone());
+            }
+        }
+        out
+    }
+
+    /// Every audio input any scene uses, so switching scenes is instant and levels are known.
+    pub fn wanted_audio(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for src in self.scenes.iter().flat_map(|s| &s.sources) {
+            if let SourceKind::Audio { device, .. } = &src.kind
+                && !device.trim().is_empty()
                 && !out.contains(device)
             {
                 out.push(device.clone());
@@ -772,6 +793,20 @@ mod tests {
             let buf = one_image(|s| s.look.fit = fit, square.clone());
             assert_eq!(px(&buf, 205, 255), corner, "{fit:?}");
         }
+    }
+
+    #[test]
+    fn corners_are_rounded_with_their_border() {
+        let look = |s: &mut Source| {
+            (s.look.rounding, s.look.border) = (1.0, 4.0);
+            s.look.border_color = [0, 255, 0, 255];
+        };
+        let round = one_image(look, halves());
+        let straight = one_image(|_| {}, halves());
+        let first = straight.iter().zip(&round).position(|(a, b)| a != b);
+        assert!(first.is_some());
+        let green = round.as_chunks::<4>().0.iter().filter(|p| p[1] > 200);
+        assert!(green.count() > 10, "the border follows the corners");
     }
 
     #[test]

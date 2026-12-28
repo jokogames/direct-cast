@@ -105,7 +105,8 @@ fn read_shape(handle: HCURSOR) -> Option<Shape> {
 /// Drawn on black and on white, a pixel tells how see-through it is.
 fn with_alpha(on_black: &[u8], on_white: &[u8]) -> Vec<u8> {
     let mut out = on_black.to_vec();
-    for (black, white) in out.chunks_exact_mut(4).zip(on_white.chunks_exact(4)) {
+    let pixels = out.as_chunks_mut::<4>().0.iter_mut();
+    for (black, white) in pixels.zip(on_white.as_chunks::<4>().0) {
         let through = (0..3)
             .map(|c| white[c].saturating_sub(black[c]))
             .max()

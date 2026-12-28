@@ -1,20 +1,29 @@
-//! What Windows gives directly: pictures of the screens, the windows and the cameras.
+//! What Windows gives directly: pictures of the screens, the windows and the cameras, sound,
+//! and the encoders that compress them.
 //!
 //! The only place of the app with `unsafe`: every call into Windows stays in this module, behind
 //! functions that are safe to call. Each capture runs on its own thread until its `Feed` is
 //! stopped, starts again by itself after a problem, and leaves its latest picture in the `Feed`.
 
 mod cursor;
+mod encode;
 mod screen;
+mod sound;
 mod webcam;
 mod window;
 
 use std::time::Duration;
 
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+use crate::audio::Sink;
 use crate::media::Feed;
 use crate::scene::CaptureDevice;
 
+pub use encode::{AAC_CONFIG, Encoded, SoundEncoder, VideoEncoder};
 pub use screen::monitors;
+pub use sound::names as microphones;
 pub use webcam::names as webcams;
 pub use window::titles as windows;
 
@@ -34,5 +43,57 @@ pub fn film(device: &CaptureDevice, feed: &Feed) {
             feed.fail(why);
         }
         feed.pause(RETRY);
+    }
+}
+
+/// Listens to the audio input `name` until the sink is stopped.
+pub fn listen(name: &str, sink: &Sink) {
+    while !sink.stopped() {
+        if let Err(why) = sound::listen(name, sink) {
+            sink.fail(why);
+        }
+        sink.pause(RETRY);
+    }
+}
+
+/// COM, open on this thread as long as this lives.
+struct Com(bool);
+
+impl Com {
+    fn open() -> Self {
+        // SAFETY: undone once, on this thread, in `drop`, if it succeeded.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: undoes the successful call of `open`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// COM and Media Foundation, open on this thread as long as this lives.
+struct Session {
+    _com: Com,
+}
+
+impl Session {
+    fn open() -> windows::core::Result<Self> {
+        let com = Com::open();
+        // SAFETY: undone once, on this thread, in `drop`.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+        Ok(Self { _com: com })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: undoes what `open` did, once; COM is closed after.
+        unsafe {
+            let _ = MFShutdown();
+        }
     }
 }

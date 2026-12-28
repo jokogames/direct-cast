@@ -30,24 +30,20 @@ pub enum Encoder {
     X264,
 }
 
-impl Encoder {
-    pub fn label(self) -> &'static str {
-        match self {
-            Encoder::Nvenc => "NVIDIA NVENC (GPU)",
-            Encoder::X264 => "x264 (CPU)",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Not a secret: public clients have no secret at all.
     pub twitch_client_id: String,
+    /// Stream through ffmpeg, as before Direct Cast did it all by itself.
+    pub use_ffmpeg: bool,
+    /// What ffmpeg encodes with.
     pub encoder: Encoder,
     pub video_bitrate_kbps: u32,
     /// Frames per second of the stream (30 or 60).
     pub fps: u32,
+    /// Show the infos of the stream before it starts.
+    pub check_infos: bool,
     /// Empty means auto-detect.
     pub ffmpeg_path: String,
     /// The color of the interface.
@@ -58,9 +54,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             twitch_client_id: builtin_client_id().to_owned(),
+            use_ffmpeg: false,
             encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
             fps: 30,
+            check_infos: true,
             ffmpeg_path: String::new(),
             accent: Accent::default(),
         }
@@ -206,9 +204,11 @@ mod tests {
         let c = Config {
             accent: Accent::Green,
             twitch_client_id: "abc".into(),
+            use_ffmpeg: true,
             encoder: Encoder::X264,
             video_bitrate_kbps: 4500,
             fps: 60,
+            check_infos: false,
             ffmpeg_path: r"C:\ffmpeg\ffmpeg.exe".into(),
         };
         let text = toml::to_string_pretty(&c).unwrap();

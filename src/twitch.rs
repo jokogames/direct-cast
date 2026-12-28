@@ -3,16 +3,25 @@
 //! The device flow needs no client secret and no local HTTP server, which suits a
 //! desktop app: the user confirms a code in the browser while we poll for the token.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 
-pub const SCOPES: &str = "channel:read:stream_key";
+use crate::sync::lock;
+
+pub mod channel;
+
+const EDIT_INFO: &str = "channel:manage:broadcast";
+/// All that is asked at once, so people log in once: the key, the infos of the stream, the chat.
+pub const SCOPES: &str =
+    "channel:read:stream_key channel:manage:broadcast user:read:chat user:write:chat";
 const DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
 const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 const VALIDATE_URL: &str = "https://id.twitch.tv/oauth2/validate";
-const STREAM_KEY_URL: &str = "https://api.twitch.tv/helix/streams/key";
+const HELIX: &str = "https://api.twitch.tv/helix";
 const INGEST_URL: &str = "rtmp://live.twitch.tv/app";
 
 const KEYRING_SERVICE: &str = "DirectCast";
@@ -28,6 +37,8 @@ pub struct Tokens {
 pub struct Account {
     pub user_id: String,
     pub login: String,
+    /// Whether the person allowed changing the infos of the stream: older logins did not ask.
+    pub can_edit: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +75,8 @@ struct ErrorResponse {
 struct ValidateResponse {
     login: String,
     user_id: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +202,7 @@ fn validate(tokens: &Tokens) -> Result<Option<Account>> {
     Ok(Some(Account {
         user_id: v.user_id,
         login: v.login,
+        can_edit: v.scopes.unwrap_or_default().iter().any(|s| s == EDIT_INFO),
     }))
 }
 
@@ -204,28 +218,68 @@ pub fn ensure_valid(client_id: &str, tokens: Tokens) -> Result<(Tokens, Account)
     Ok((fresh, acc))
 }
 
-pub fn fetch_stream_key(client_id: &str, tokens: &Tokens, account: &Account) -> Result<String> {
-    let resp = http()?
-        // user_id is numeric, no encoding needed.
-        .get(format!(
-            "{STREAM_KEY_URL}?broadcaster_id={}",
-            account.user_id
-        ))
-        .header("Authorization", format!("Bearer {}", tokens.access_token))
-        .header("Client-Id", client_id)
-        .send()?;
-    if !resp.status().is_success() {
-        bail!(
-            "récupération de la clé de stream impossible ({})",
-            resp.status()
-        );
+/// Someone logged in. Calls may come from several threads.
+pub struct Session {
+    pub account: Account,
+    client_id: String,
+    tokens: Mutex<Tokens>,
+}
+
+impl Session {
+    pub fn new(client_id: String, tokens: Tokens, account: Account) -> Self {
+        Self {
+            account,
+            client_id,
+            tokens: Mutex::new(tokens),
+        }
     }
-    let r: StreamKeyResponse = resp.json()?;
-    r.data
-        .into_iter()
-        .next()
-        .map(|i| i.stream_key)
-        .context("Twitch n'a renvoyé aucune clé de stream")
+
+    /// Sends a request to Twitch, with a new token if the one held has expired.
+    fn send(&self, request: impl Fn(&Client) -> RequestBuilder) -> Result<Response> {
+        let http = http()?;
+        let send = |token: &str| {
+            request(&http)
+                .bearer_auth(token)
+                .header("Client-Id", &self.client_id)
+                .send()
+                .map_err(|e| e.without_url())
+        };
+        let used = lock(&self.tokens).access_token.clone();
+        let resp = send(&used)?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        let token = {
+            let mut tokens = lock(&self.tokens);
+            // Another thread may have been here: each refresh token works once.
+            if tokens.access_token == used {
+                *tokens = refresh(&self.client_id, &tokens)?;
+                store_tokens(&tokens);
+            }
+            tokens.access_token.clone()
+        };
+        Ok(send(&token)?)
+    }
+
+    pub fn stream_key(&self) -> Result<String> {
+        let user = &self.account.user_id;
+        let resp = self.send(|http| {
+            http.get(format!("{HELIX}/streams/key"))
+                .query(&[("broadcaster_id", user)])
+        })?;
+        if !resp.status().is_success() {
+            bail!(
+                "récupération de la clé de stream impossible ({})",
+                resp.status()
+            );
+        }
+        let r: StreamKeyResponse = resp.json()?;
+        r.data
+            .into_iter()
+            .next()
+            .map(|i| i.stream_key)
+            .context("Twitch n'a renvoyé aucune clé de stream")
+    }
 }
 
 // Tokens live in the Windows Credential Manager, never on disk in clear.

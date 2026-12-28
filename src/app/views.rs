@@ -8,6 +8,7 @@ use egui::{Align, CornerRadius, Layout, Margin, RichText};
 use egui_phosphor::regular as icon;
 
 use super::{Auth, DirectCastApp, needs_client_id, pick_image};
+use crate::audio::DESKTOP;
 use crate::lang::t;
 use crate::scene::{Canvas, CaptureDevice, Scene, Source, SourceKind};
 use crate::sync::{lock, write};
@@ -18,6 +19,7 @@ pub(super) fn kind_icon(kind: &SourceKind) -> &'static str {
         SourceKind::Text { .. } => icon::TEXT_T,
         SourceKind::Image { .. } => icon::IMAGE,
         SourceKind::Capture { device } => device_icon(device),
+        SourceKind::Audio { device, .. } if device == DESKTOP => icon::SPEAKER_HIGH,
         SourceKind::Audio { .. } => icon::MICROPHONE,
     }
 }
@@ -45,6 +47,11 @@ impl DirectCastApp {
         egui::Panel::top("top")
             .frame(theme::bar(theme::PANEL))
             .show(ui, |ui| self.top_bar(ui));
+        if matches!(self.auth, Auth::LoggedIn(_)) {
+            egui::Panel::top("infos")
+                .frame(theme::bar(theme::CARD))
+                .show(ui, |ui| self.infos_bar(ui));
+        }
         egui::Panel::bottom("broadcast")
             .frame(theme::bar(theme::PANEL))
             .show(ui, |ui| self.broadcast_bar(ui));
@@ -77,7 +84,9 @@ impl DirectCastApp {
             )
             .show(ui, |ui| self.preview(ui));
 
-        if matches!(self.auth, Auth::LoggedIn { .. }) {
+        self.infos_window(&ui.ctx().clone());
+        self.shortcuts_window(&ui.ctx().clone());
+        if matches!(self.auth, Auth::LoggedIn(_)) {
             self.show_login = false;
         } else if self.show_login {
             self.login_window(&ui.ctx().clone());
@@ -91,7 +100,8 @@ impl DirectCastApp {
             ui.heading(RichText::new("Direct Cast").strong().color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match &self.auth {
-                    Auth::LoggedIn { account, .. } => {
+                    Auth::LoggedIn(session) => {
+                        let account = &session.account;
                         let name = format!("{}  {}", icon::USER, account.login);
                         ui.menu_button(name, |ui| {
                             let channel = format!(
@@ -155,8 +165,8 @@ impl DirectCastApp {
                     t("Start the stream", "Démarrer le stream")
                 );
                 if ui.add(theme::main_button(start, theme::accent())).clicked() {
-                    if matches!(self.auth, Auth::LoggedIn { .. }) {
-                        self.start_stream();
+                    if matches!(self.auth, Auth::LoggedIn(_)) {
+                        self.ask_to_start();
                     } else {
                         self.show_login = true;
                     }
@@ -168,6 +178,7 @@ impl DirectCastApp {
                 if theme::icon_button(ui, true, icon::TERMINAL_WINDOW, log) {
                     self.show_log = !self.show_log;
                 }
+                self.history_buttons(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     self.status(ui);
                 });
@@ -209,7 +220,7 @@ impl DirectCastApp {
             ui.add(egui::Label::new(RichText::new(&text).color(WARN)).truncate())
                 .on_hover_text(&text);
         } else if self.stream.is_none() && !self.stream_starting {
-            let ready = if matches!(self.auth, Auth::LoggedIn { .. }) {
+            let ready = if matches!(self.auth, Auth::LoggedIn(_)) {
                 t("Ready to stream", "Prêt à diffuser")
             } else {
                 t(
@@ -241,6 +252,7 @@ impl DirectCastApp {
                             name: &scene.name,
                             dim: false,
                             actions: &[],
+                            level: None,
                         };
                         let row = ui.push_id(i, |ui| theme::row(ui, row)).inner;
                         clicked = row.map(|_| i).or(clicked);
@@ -312,11 +324,17 @@ impl DirectCastApp {
                     // The front one first, as they are seen.
                     let n = scene.sources.len();
                     for (i, src) in scene.sources.iter_mut().enumerate().rev() {
-                        let eye = if src.visible {
-                            (icon::EYE, t("Hide", "Masquer"))
-                        } else {
-                            (icon::EYE_SLASH, t("Show", "Afficher"))
+                        let sound = match &src.kind {
+                            SourceKind::Audio { device, .. } => Some(device),
+                            _ => None,
                         };
+                        let shown = match (sound.is_some(), src.visible) {
+                            (false, true) => (icon::EYE, t("Hide", "Masquer")),
+                            (false, false) => (icon::EYE_SLASH, t("Show", "Afficher")),
+                            (true, true) => (icon::SPEAKER_HIGH, t("Mute", "Couper")),
+                            (true, false) => (icon::SPEAKER_SLASH, t("Unmute", "Rétablir")),
+                        };
+
                         let lock = if src.locked {
                             (icon::LOCK_SIMPLE, t("Unlock", "Déverrouiller"))
                         } else {
@@ -328,7 +346,14 @@ impl DirectCastApp {
                             icon: kind_icon(&src.kind),
                             name: &src.name,
                             dim: !src.visible,
-                            actions: &[lock, eye],
+                            actions: &[lock, shown],
+                            level: sound.map(|d| {
+                                if src.visible {
+                                    self.audio.level(d)
+                                } else {
+                                    0.0
+                                }
+                            }),
                         };
                         match ui.push_id(i, |ui| theme::row(ui, row)).inner {
                             Some(theme::RowClick::Row) => self.selected_source = i,
@@ -415,13 +440,22 @@ impl DirectCastApp {
                 picked = Some(Source::new(name, SourceKind::Capture { device }, canvas));
             }
         }
-        if item(ui, icon::MICROPHONE, "Audio") {
-            let device = self.devices.audio.first().cloned().unwrap_or_default();
-            let kind = SourceKind::Audio {
-                device,
-                volume: 1.0,
-            };
-            picked = Some(Source::new("Audio", kind, canvas));
+        let mic = self.devices.audio.first().cloned().unwrap_or_default();
+        for (symbol, name, device) in [
+            (
+                icon::SPEAKER_HIGH,
+                t("PC sound", "Son du PC"),
+                DESKTOP.to_owned(),
+            ),
+            (icon::MICROPHONE, t("Microphone", "Micro"), mic),
+        ] {
+            if item(ui, symbol, name) {
+                let kind = SourceKind::Audio {
+                    device,
+                    volume: 1.0,
+                };
+                picked = Some(Source::new(name, kind, canvas));
+            }
         }
         picked
     }

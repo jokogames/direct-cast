@@ -1,11 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod audio;
 mod config;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod h264;
 mod lang;
 mod media;
 #[cfg(windows)]
 mod native;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod rtmp;
 mod scene;
 mod stream;
 mod sync;

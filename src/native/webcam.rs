@@ -6,54 +6,17 @@ use windows::Win32::Media::MediaFoundation::{
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVideoFormat_RGB32,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_RGB32,
 };
-use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{PWSTR, Result};
 
+use super::Session;
 use crate::lang::t;
 use crate::media::Feed;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-
-/// COM and Media Foundation, open on this thread as long as this lives.
-struct Session {
-    com: bool,
-}
-
-impl Session {
-    fn open() -> Result<Self> {
-        // SAFETY: each successful call is undone once, on this thread, in `drop`.
-        unsafe {
-            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let session = Self { com };
-            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                if session.com {
-                    CoUninitialize();
-                }
-                std::mem::forget(session);
-                return Err(e);
-            }
-            Ok(session)
-        }
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // SAFETY: undoes what `open` did, once.
-        unsafe {
-            let _ = MFShutdown();
-            if self.com {
-                CoUninitialize();
-            }
-        }
-    }
-}
 
 fn attributes() -> Result<IMFAttributes> {
     let mut out = None;

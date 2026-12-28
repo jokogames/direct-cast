@@ -1,9 +1,12 @@
-//! Output: renders frames at a fixed rate and pipes them into ffmpeg, which encodes
-//! (H.264 + AAC) and pushes the stream over RTMP. Audio inputs are opened by ffmpeg itself and
-//! mixed there.
+//! Output: composes the pictures at a fixed rate, mixes the sound, and streams both.
+//! `direct` does it all here; the older way, through ffmpeg, stays until that has proved itself.
+
+#[cfg(windows)]
+mod direct;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::audio::{self, Audio};
 use crate::config::Encoder;
 use crate::media::Media;
 use crate::scene::{Canvas, Renderer, SceneCollection};
@@ -88,13 +92,11 @@ pub fn resolve_encoder(wanted: Encoder, nvenc_ok: impl FnOnce() -> bool) -> (Enc
 }
 
 pub struct StreamSettings {
-    pub ffmpeg: PathBuf,
-    pub encoder: Encoder,
+    /// The ffmpeg to go through, and what it encodes with; none means Windows and ourselves.
+    pub ffmpeg: Option<(PathBuf, Encoder)>,
     pub bitrate_kbps: u32,
     pub canvas: Canvas,
     pub fps: u32,
-    /// Audio inputs to mix, with their volume (1.0 unchanged); none means a silent track.
-    pub audio: Vec<(String, f32)>,
     /// Contains the stream key: never display it.
     pub url: String,
 }
@@ -102,6 +104,8 @@ pub struct StreamSettings {
 #[derive(Default)]
 pub struct StreamStats {
     pub frames: AtomicU64,
+    /// Pictures left out because the computer could not keep up.
+    pub skipped: AtomicU64,
     pub stopped: AtomicBool,
     pub log: Mutex<VecDeque<String>>,
     pub error: Mutex<Option<String>>,
@@ -139,9 +143,15 @@ impl Stream {
         settings: StreamSettings,
         scenes: Arc<RwLock<SceneCollection>>,
         media: Arc<Media>,
+        audio: Arc<Audio>,
     ) -> Result<Self> {
         let renderer = Renderer::new()?;
-        let mut child = hidden(Command::new(&settings.ffmpeg).args(ffmpeg_args(&settings)))
+        let Some((ffmpeg, encoder)) = settings.ffmpeg.clone() else {
+            return Self::start_direct(settings, renderer, scenes, media, audio);
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let args = ffmpeg_args(&settings, encoder, listener.local_addr()?);
+        let mut child = hidden(Command::new(&ffmpeg).args(args))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -164,6 +174,13 @@ impl Stream {
             });
         }
 
+        let start = Instant::now();
+        {
+            let (scenes, stop) = (scenes.clone(), stop.clone());
+            // When this ends early ffmpeg does too, and says why.
+            std::thread::spawn(move || serve_audio(&listener, start, &scenes, &audio, &stop));
+        }
+
         let worker = {
             let stats = stats.clone();
             let stop = stop.clone();
@@ -173,7 +190,7 @@ impl Stream {
                     &renderer,
                     &scenes,
                     &media,
-                    (canvas, fps),
+                    (canvas, fps, start),
                     &stats,
                     &stop,
                 );
@@ -192,10 +209,63 @@ impl Stream {
 
         Ok(Self {
             stats,
+            started: start,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    #[cfg(windows)]
+    fn start_direct(
+        settings: StreamSettings,
+        renderer: Renderer,
+        scenes: Arc<RwLock<SceneCollection>>,
+        media: Arc<Media>,
+        audio: Arc<Audio>,
+    ) -> Result<Self> {
+        let stats = Arc::new(StreamStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (stats, stop) = (stats.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("stream".into())
+                .spawn(move || {
+                    let show = direct::Show {
+                        renderer: &renderer,
+                        scenes: &scenes,
+                        media: &media,
+                        audio: &audio,
+                        stats: &stats,
+                        stop: &stop,
+                    };
+                    let result = direct::run(&settings, &show);
+                    if let Err(e) = result
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        let e = mask_secret(&format!("{e:#}"), &settings.url);
+                        stats.push_log(e.clone());
+                        *lock(&stats.error) = Some(e);
+                    }
+                    stats.stopped.store(true, Ordering::Relaxed);
+                })?
+        };
+        Ok(Self {
+            stats,
             started: Instant::now(),
             stop,
             worker: Some(worker),
         })
+    }
+
+    #[cfg(not(windows))]
+    fn start_direct(
+        _: StreamSettings,
+        _: Renderer,
+        _: Arc<RwLock<SceneCollection>>,
+        _: Arc<Media>,
+        _: Arc<Audio>,
+    ) -> Result<Self> {
+        bail!("sans ffmpeg, seulement sous Windows")
     }
 
     pub fn stop(&mut self) {
@@ -212,7 +282,8 @@ impl Drop for Stream {
     }
 }
 
-fn ffmpeg_args(s: &StreamSettings) -> Vec<String> {
+/// `audio` is where the mixed sound is served (see `serve_audio`).
+fn ffmpeg_args(s: &StreamSettings, encoder: Encoder, audio: SocketAddr) -> Vec<String> {
     let b = s.bitrate_kbps;
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|x| x.to_string()));
@@ -226,30 +297,10 @@ fn ffmpeg_args(s: &StreamSettings) -> Vec<String> {
         &format!("{}x{}", s.canvas.width, s.canvas.height),
     ]);
     push(&["-framerate", &s.fps.to_string(), "-i", "-"]);
-    if s.audio.is_empty() {
-        // Twitch expects an audio track: silence when there is no audio input.
-        push(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=channel_layout=stereo:sample_rate=48000",
-        ]);
-        push(&["-map", "0:v", "-map", "1:a"]);
-    } else {
-        for (device, _) in &s.audio {
-            let input = audio_input_args(device, cfg!(windows));
-            push(&input.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        push(&[
-            "-filter_complex",
-            &audio_filter(&s.audio),
-            "-map",
-            "0:v",
-            "-map",
-            "[aout]",
-        ]);
-    }
-    match s.encoder {
+    push(&["-f", "f32le", "-ar", "48000", "-ac", "2"]);
+    push(&["-i", &format!("tcp://{audio}")]);
+    push(&["-map", "0:v", "-map", "1:a"]);
+    match encoder {
         Encoder::Nvenc => push(&[
             "-c:v",
             "h264_nvenc",
@@ -288,45 +339,41 @@ fn ffmpeg_args(s: &StreamSettings) -> Vec<String> {
     a
 }
 
-/// The input options of one audio device.
-fn audio_input_args(device: &str, windows: bool) -> Vec<String> {
-    let a: Vec<&str> = if windows {
-        vec!["-f", "dshow", "-audio_buffer_size", "50", "-i"]
-    } else {
-        vec!["-f", "pulse", "-i"]
+/// Gives ffmpeg the mixed sound of the active scene, over a connection local to this computer.
+/// ffmpeg has one place for raw data, its standard input, and the picture takes it.
+fn serve_audio(
+    listener: &TcpListener,
+    start: Instant,
+    scenes: &RwLock<SceneCollection>,
+    audio: &Audio,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let mut out = loop {
+        match listener.accept() {
+            Ok((out, _)) => break out,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     };
-    let mut a: Vec<String> = a.into_iter().map(String::from).collect();
-    a.push(if windows {
-        format!("audio={device}")
-    } else {
-        device.to_owned()
-    });
-    a
-}
-
-/// Sets each input's volume, keeps it in step with the clock, and mixes them into [aout].
-/// Audio inputs come after the video, so the first is input 1.
-fn audio_filter(audio: &[(String, f32)]) -> String {
-    let mut parts: Vec<String> = audio
-        .iter()
-        .enumerate()
-        .map(|(i, (_, vol))| {
-            format!(
-                "[{}:a]aresample=48000:async=1,aformat=channel_layouts=stereo,volume={vol:.2}[a{i}]",
-                i + 1
-            )
-        })
-        .collect();
-    let labels: String = (0..audio.len()).map(|i| format!("[a{i}]")).collect();
-    if audio.len() == 1 {
-        parts.push("[a0]anull[aout]".into());
-    } else {
-        parts.push(format!(
-            "{labels}amix=inputs={}:normalize=0:dropout_transition=0[aout]",
-            audio.len()
-        ));
+    out.set_nonblocking(false)?;
+    out.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut sent = 0;
+    while !stop.load(Ordering::Relaxed) {
+        // As many samples as the time since the first picture: sound and picture stay together.
+        let due = (start.elapsed().as_secs_f64() * audio::RATE as f64) as usize;
+        let inputs = read(scenes).active_scene().audio_inputs();
+        let mix = audio.mix(&inputs, due - sent);
+        sent = due;
+        let bytes: Vec<u8> = mix.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        out.write_all(&bytes)?;
+        std::thread::sleep(Duration::from_millis(20));
     }
-    parts.join(";")
+    Ok(())
 }
 
 fn frame_loop(
@@ -334,12 +381,11 @@ fn frame_loop(
     renderer: &Renderer,
     scenes: &RwLock<SceneCollection>,
     media: &Media,
-    (canvas, fps): (Canvas, u32),
+    (canvas, fps, start): (Canvas, u32, Instant),
     stats: &StreamStats,
     stop: &AtomicBool,
 ) -> Result<()> {
     let frame_dur = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let start = Instant::now();
     let mut buf = Arc::new(Vec::new());
     let mut rendered_rev = 0;
     let mut n: u32 = 0;
@@ -392,14 +438,20 @@ mod tests {
 
     fn settings(encoder: Encoder) -> StreamSettings {
         StreamSettings {
-            ffmpeg: PathBuf::from("ffmpeg"),
-            encoder,
+            ffmpeg: Some(("ffmpeg".into(), encoder)),
             bitrate_kbps: 4000,
             canvas: Canvas::HD,
             fps: 30,
-            audio: Vec::new(),
             url: "rtmp://live.twitch.tv/app/live_secret".into(),
         }
+    }
+
+    fn args(s: &StreamSettings) -> Vec<String> {
+        ffmpeg_args(
+            s,
+            s.ffmpeg.as_ref().unwrap().1,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 4000)),
+        )
     }
 
     fn value_after(args: &[String], flag: &str) -> Option<String> {
@@ -410,15 +462,15 @@ mod tests {
 
     #[test]
     fn args_select_encoder() {
-        let nv = ffmpeg_args(&settings(Encoder::Nvenc));
+        let nv = args(&settings(Encoder::Nvenc));
         assert_eq!(value_after(&nv, "-c:v").as_deref(), Some("h264_nvenc"));
-        let x = ffmpeg_args(&settings(Encoder::X264));
+        let x = args(&settings(Encoder::X264));
         assert_eq!(value_after(&x, "-c:v").as_deref(), Some("libx264"));
     }
 
     #[test]
     fn args_match_canvas_and_bitrate() {
-        let a = ffmpeg_args(&settings(Encoder::Nvenc));
+        let a = args(&settings(Encoder::Nvenc));
         assert_eq!(value_after(&a, "-s").as_deref(), Some("1280x720"));
         assert_eq!(value_after(&a, "-b:v").as_deref(), Some("4000k"));
         assert_eq!(value_after(&a, "-bufsize").as_deref(), Some("8000k"));
@@ -433,64 +485,27 @@ mod tests {
             height: 1080,
         };
         s.fps = 60;
-        let a = ffmpeg_args(&s);
+        let a = args(&s);
         assert_eq!(value_after(&a, "-s").as_deref(), Some("1920x1080"));
         assert_eq!(value_after(&a, "-framerate").as_deref(), Some("60"));
         assert_eq!(value_after(&a, "-g").as_deref(), Some("120"));
     }
 
     #[test]
-    fn silent_track_without_audio_inputs() {
-        let a = ffmpeg_args(&settings(Encoder::X264));
-        assert!(a.iter().any(|x| x.starts_with("anullsrc")));
-        assert!(!a.contains(&"-filter_complex".to_string()));
-    }
-
-    #[test]
-    fn audio_inputs_are_opened_and_mixed() {
-        let mut s = settings(Encoder::X264);
-        s.audio = vec![("Micro".into(), 1.0), ("Mixage stéréo".into(), 0.5)];
-        let a = ffmpeg_args(&s);
-        assert!(!a.iter().any(|x| x.starts_with("anullsrc")));
-        let filter = value_after(&a, "-filter_complex").unwrap();
-        assert!(filter.contains("[1:a]"));
-        assert!(filter.contains("[2:a]"));
-        assert!(filter.contains("volume=0.50"));
-        assert!(filter.contains("amix=inputs=2"));
-        let maps: Vec<_> = a
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| *x == "-map")
-            .map(|(i, _)| a[i + 1].clone())
+    fn the_mixed_sound_is_the_second_input() {
+        let a = args(&settings(Encoder::X264));
+        let inputs: Vec<_> = a
+            .windows(2)
+            .filter(|w| w[0] == "-i")
+            .map(|w| &w[1])
             .collect();
-        assert_eq!(maps, ["0:v", "[aout]"]);
-    }
-
-    #[test]
-    fn one_audio_input_is_not_mixed() {
-        let f = audio_filter(&[("Micro".into(), 0.8)]);
-        assert!(!f.contains("amix"));
-        assert!(f.ends_with("[aout]"));
-    }
-
-    #[test]
-    fn dshow_audio_input_on_windows() {
-        assert_eq!(
-            audio_input_args("Micro (USB)", true),
-            [
-                "-f",
-                "dshow",
-                "-audio_buffer_size",
-                "50",
-                "-i",
-                "audio=Micro (USB)"
-            ]
-        );
+        assert_eq!(inputs, ["-", "tcp://127.0.0.1:4000"]);
+        assert!(a.windows(2).any(|w| w == ["-map", "1:a"]));
     }
 
     #[test]
     fn args_end_with_flv_output_url() {
-        let a = ffmpeg_args(&settings(Encoder::X264));
+        let a = args(&settings(Encoder::X264));
         assert_eq!(
             &a[a.len() - 3..],
             ["-f", "flv", "rtmp://live.twitch.tv/app/live_secret"]
@@ -573,15 +588,14 @@ mod tests {
         media.sync_captures(canvas, 30, &sc.wanted_captures());
         let out = std::env::temp_dir().join(format!("direct-cast-{}.flv", std::process::id()));
         let settings = StreamSettings {
-            ffmpeg,
-            encoder: Encoder::X264,
+            ffmpeg: Some((ffmpeg, Encoder::X264)),
             bitrate_kbps: 500,
             canvas,
             fps: 30,
-            audio: Vec::new(),
             url: out.display().to_string(),
         };
-        let mut stream = Stream::start(settings, Arc::new(RwLock::new(sc)), media).unwrap();
+        let mut stream =
+            Stream::start(settings, Arc::new(RwLock::new(sc)), media, Arc::default()).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         stream.stop();
         assert!(lock(&stream.stats.error).is_none());

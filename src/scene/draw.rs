@@ -378,13 +378,35 @@ fn blit(buf: &mut [u8], canvas: Canvas, frame: &Frame, src: &Source) {
             frame.rgba[s + 3],
         ]
     };
-    let put = |dst: &mut [u8], px: [u8; 4]| match (px[3], opacity) {
+    let put = |dst: &mut [u8], (px, shown): ([u8; 4], f32)| match (px[3], opacity * shown) {
+        (_, 0.0) => {}
         (0, _) => {}
         (255, 1.0) => dst.copy_from_slice(&px),
         (a, o) => blend(dst, px, f32::from(a) / 255.0 * o),
     };
     let border = look.border.max(0.0).min(w.min(h) / 2.0);
     let on_border = |u: f32, v: f32| u < border || v < border || u >= w - border || v >= h - border;
+    let radius = look.rounding.clamp(0.0, 1.0) * w.min(h) / 2.0;
+    // What is seen at a place, and how much of it: the edge of a round corner is soft.
+    let shade = |u: f32, v: f32, px: [u8; 4]| {
+        let in_corner = (radius - u.min(w - u), radius - v.min(h - v));
+        if in_corner.0 > 0.0 && in_corner.1 > 0.0 {
+            let depth = radius - in_corner.0.hypot(in_corner.1);
+            let shown = (depth + 0.5).clamp(0.0, 1.0);
+            let edge = if border > 0.0 {
+                (border - depth + 0.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let color = std::array::from_fn(|i| mix(px[i], look.border_color[i], edge));
+            return (color, shown);
+        }
+        if border > 0.0 && on_border(u, v) {
+            (look.border_color, 1.0)
+        } else {
+            (px, 1.0)
+        }
+    };
 
     let (cw, ch) = (canvas.width as i32, canvas.height as i32);
     let angle = look.rotation.to_radians();
@@ -412,21 +434,48 @@ fn blit(buf: &mut [u8], canvas: Canvas, frame: &Frame, src: &Source) {
             .map(|x| x as f32 + 0.5 - x0)
             .map(|u| (u, column(u)))
             .collect();
+        // Borders and round corners are only near the edges: the rest is quick.
+        let margin = border.max(radius);
+        let inside = |at: f32, size: f32| at >= margin && at < size - margin;
+        let from_left = cols.iter().take_while(|(u, _)| !inside(*u, w)).count();
+        let from_right = cols.iter().rev().take_while(|(u, _)| !inside(*u, w));
+        let to_right = (cols.len() - from_right.count()).max(from_left);
+        // Neighbours in the picture that stay neighbours are copied in one go.
+        let middle = &cols[from_left..to_right];
+        let as_is = opacity == 1.0 && middle.windows(2).all(|p| p[1].1 == p[0].1 + 1);
+        let width = frame.width as usize;
+        let lines = frame.rgba.as_chunks::<4>().0;
         for y in top..bottom {
             let v = y as f32 + 0.5 - y0;
             let fy = line(v);
             let out = (y * cw + left) as usize * 4;
             let row = &mut buf[out..out + cols.len() * 4];
-            for (dst, &(u, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
-                let edge = border > 0.0 && on_border(u, v);
-                put(
-                    dst,
-                    if edge {
-                        look.border_color
-                    } else {
-                        pixel(fx, fy)
-                    },
-                );
+            let row = row.as_chunks_mut::<4>().0;
+            let near = if inside(v, h) {
+                from_left..to_right
+            } else {
+                0..0
+            };
+            let edges = (0..near.start).chain(near.end..cols.len());
+            for i in edges {
+                let (u, fx) = cols[i];
+                put(&mut row[i], shade(u, v, pixel(fx, fy)));
+            }
+            if near.is_empty() {
+                continue;
+            }
+            let picture = &lines[fy * width..(fy + 1) * width];
+            let dst = &mut row[near];
+            if as_is {
+                let first = middle[0].1;
+                let src = &picture[first..first + middle.len()];
+                if src.iter().fold(255, |a, px| a & px[3]) == 255 {
+                    dst.copy_from_slice(src);
+                    continue;
+                }
+            }
+            for (dst, (_, fx)) in dst.iter_mut().zip(middle) {
+                put(dst, (picture[*fx], 1.0));
             }
         }
         return;
@@ -439,12 +488,7 @@ fn blit(buf: &mut [u8], canvas: Canvas, frame: &Frame, src: &Source) {
             if u < 0.0 || v < 0.0 || u >= w || v >= h {
                 continue;
             }
-            let edge = border > 0.0 && on_border(u, v);
-            let px = if edge {
-                look.border_color
-            } else {
-                pixel(column(u), line(v))
-            };
+            let px = shade(u, v, pixel(column(u), line(v)));
             put(&mut buf[(y * cw + x) as usize * 4..][..4], px);
         }
     }

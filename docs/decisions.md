@@ -17,8 +17,8 @@ ffmpeg est en train d'être retiré : il fallait l'installer à part. Les captur
 
 L'`unsafe` que cela demande reste dans `src/native`, derrière des fonctions sûres.
 
-## Audio mixé par ffmpeg
-Chaque entrée audio visible de la scène active est ouverte par le ffmpeg du flux (dshow), mise à son volume, recalée sur l'horloge (`aresample=async=1`) et mixée (`amix`). Le son du bureau passe par une entrée « Mixage stéréo » quand le pilote l'offre. Les entrées sont fixées au démarrage du flux : changer de scène change l'image, pas le son.
+## Son capté et mixé par l'app
+Les entrées sont lues par WASAPI (crate `wasapi`), que Windows convertit lui-même en 48 kHz stéréo. Le son du PC est ce que joue la sortie par défaut : pas besoin d'une entrée « Mixage stéréo ». Le mixage demande à chaque entrée autant d'échantillons que l'horloge du flux en réclame ; une entrée en retard compte comme du silence, une entrée en avance perd ce qui dépasse 0,2 s. Il suit la scène active : changer de scène ou couper une source s'entend tout de suite. Au-delà de 0,8 le mixage est adouci pour ne pas saturer. Les entrées restent ouvertes tant qu'une scène s'en sert, pour que les vumètres bougent avant le direct. En attendant l'encodage natif, ffmpeg reçoit ce mixage par une connexion locale, son entrée standard étant prise par l'image.
 
 ## Device Code Flow pour Twitch
 Pas de secret client dans un exécutable distribué, pas de serveur HTTP local. L'application Twitch doit être de type « Public ».
@@ -27,7 +27,7 @@ Pas de secret client dans un exécutable distribué, pas de serveur HTTP local. 
 Plutôt qu'un fichier en clair dans le dossier de configuration.
 
 ## Piste audio silencieuse
-Twitch attend une piste audio. Une source `anullsrc` en tient lieu tant qu'il n'y a pas de sources audio.
+Twitch attend une piste audio. Sans source audio, le mixage donne du silence.
 
 ## Déploiement sous un utilisateur dédié
 La CI se connecte au serveur avec une clé propre à ce dépôt, sous l'utilisateur `direct-cast`, qui ne peut écrire que dans le dossier du site. Une fuite de la clé ne donne donc pas la main sur la machine.
@@ -37,3 +37,9 @@ Un Client ID Twitch n'est pas un secret. Le compiler via la variable `TWITCH_CLI
 
 ## Repli automatique sur x264
 Les builds récents de ffmpeg exigent un pilote NVIDIA récent pour NVENC, que des GPU plus anciens ne reçoivent plus. Au démarrage du flux, un court encodage de test vérifie que NVENC s'ouvre vraiment ; sinon la diffusion part en x264 et l'interface le signale.
+
+## Diffusion par Windows et par nous-mêmes
+Les encodeurs H.264 (celui de la carte graphique s'il marche, sinon celui de Microsoft) et AAC de Media Foundation remplacent ffmpeg, et `rtmp.rs` parle à Twitch : plus rien à installer. Une image d'essai est encodée avant de choisir la carte graphique, certains pilotes acceptant tout pour échouer ensuite. Si le PC est trop lent, des images sont sautées plutôt que de prendre du retard. ffmpeg reste au choix dans les réglages tant qu'un vrai direct n'a pas validé ce chemin.
+
+## Gestes de l'aperçu
+Ceux d'OBS quand ils existent (Ctrl suspend l'aimantation, Alt recadre en tirant un bord, Maj libère les proportions), ceux des logiciels de dessin sinon (Alt en déplaçant copie, Maj garde l'axe, tourne par pas). Chaque geste repart de la source telle qu'elle était au début : rien ne s'accumule. Annuler garde des copies entières des scènes, petites, une par modification terminée.

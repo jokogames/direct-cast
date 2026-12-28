@@ -11,7 +11,12 @@
 | `scene/draw.rs` | Compositeur CPU (`Renderer`), qui produit une image RGBA à la taille du canevas (`Canvas`). |
 | `media.rs` | Pixels des sources raster : images décodées une fois et gardées, captures filmées chacune sur son thread, mire de test. |
 | `native/` | Ce que Windows donne directement : écrans (duplication du bureau, plus le curseur), fenêtres (Windows Graphics Capture), webcams (Media Foundation). Le seul endroit avec de l'`unsafe`. |
-| `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, y ouvre et mixe les entrées audio, lit son journal. |
+| `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, lui sert le son mixé par une connexion locale, lit son journal. |
+| `audio.rs` | Entrées audio écoutées, niveaux, mixage à 48 kHz stéréo. La capture elle-même est dans `native/sound.rs` (WASAPI). |
+| `stream/direct.rs` | Diffusion sans ffmpeg : cadence, encodeurs de Windows (`native/encode.rs`), mise en ordre et envoi. |
+| `h264.rs`, `rtmp.rs` | Mise en forme H.264 et AAC pour RTMP, et le protocole lui-même. |
+| `app/stage.rs`, `app/shape.rs`, `app/history.rs` | L'aperçu à la souris et au clavier, sa géométrie (aimantation, poignées), annuler et rétablir. |
+| `app/infos.rs`, `twitch/channel.rs` | Infos du stream : bandeau, fenêtre, préréglages, appels à Twitch. |
 | `twitch.rs` | Connexion OAuth (device code), validation et renouvellement du jeton, clé de stream. |
 | `config.rs` | Réglages persistants (`config.toml`) et scènes (`scenes.json`, écrit une seconde après la dernière modification et à la fermeture) dans le dossier de configuration de l'utilisateur. |
 | `sync.rs` | Verrous qui survivent à l'empoisonnement. |
@@ -21,7 +26,8 @@
 - **UI** : egui. Ne fait jamais d'appel réseau ; reçoit les résultats des tâches de fond par un canal `mpsc` et redemande un rendu.
 - **Tâches de fond** : un thread par appel Twitch (connexion, restauration de session, récupération de la clé).
 - **Captures** : un thread par chose filmée, qui garde la dernière image et recommence seul après un problème.
-- **Flux** : un thread compose et écrit les images dans stdin de ffmpeg, cadencé sur l'heure de départ ; un second lit stderr de ffmpeg pour le journal.
+- **Flux** : un thread compose et écrit les images dans stdin de ffmpeg, cadencé sur l'heure de départ ; un second lit stderr de ffmpeg pour le journal ; un troisième mixe le son sur la même horloge.
+- **Son** : un thread par entrée utilisée par une scène, arrêté quand plus aucune ne s'en sert.
 
 ## Données
 
@@ -35,5 +41,5 @@ Les captures sont partagées par ce qu'elles filment (deux sources sur la même 
 captures natives (écran, fenêtre) ─┐
 images ───────────────────────────┤
 SceneCollection ─► Renderer (CPU, RGBA) ─► stdin ffmpeg ─► h264_nvenc | libx264 ─┐
-entrées audio dshow ─► ffmpeg (volume, aresample, amix) ─► AAC ──────────────────┴─► FLV/RTMP ─► Twitch
+WASAPI (son du PC, micros) ─► Audio::mix ─► TCP local ─► ffmpeg ─► AAC ───────┴─► FLV/RTMP ─► Twitch
 ```

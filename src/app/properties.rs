@@ -9,7 +9,8 @@ use egui_phosphor::regular as icon;
 
 use super::views::kind_icon;
 use super::{DirectCastApp, device_combo, file_name, pick_image};
-use crate::config::{Encoder, FPS_CHOICES};
+use crate::audio::DESKTOP;
+use crate::config::{Config, Encoder, FPS_CHOICES};
 use crate::lang::t;
 use crate::scene::{Align, Canvas, CaptureDevice, Fit, Look, Scene, Source, SourceKind, TextStyle};
 use crate::sync::{read, write};
@@ -293,6 +294,8 @@ fn look_properties(ui: &mut egui::Ui, look: &mut Look, canvas: Canvas) -> bool {
                 .changed()
     });
     let thickest = (canvas.height as f32 * 0.05).round();
+    let round = t("Round corners", "Coins arrondis");
+    changed |= percent(ui, round, &mut look.rounding, 1.0);
     let border = t("Border", "Bordure");
     changed |= slider(ui, border, &mut look.border, 0.0..=thickest, " px");
     if look.border > 0.0 {
@@ -392,13 +395,20 @@ impl DirectCastApp {
                 }
             }
             SourceKind::Audio { device, volume } => {
-                changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
+                if device == DESKTOP {
+                    ui.small(t(
+                        "Everything this computer plays.",
+                        "Tout ce que joue cet ordinateur.",
+                    ));
+                } else {
+                    changed |= device_combo(ui, t("Input", "Entrée"), device, &self.devices.audio);
+                    self.refresh_button(ui);
+                }
                 changed |= percent(ui, "Volume", volume, 2.0);
-                ui.small(t(
-                    "Mixed into the stream when it starts, if it is visible in the active scene.",
-                    "Mixée dans le stream à son démarrage, si elle est visible dans la scène active.",
-                ));
-                self.refresh_button(ui);
+                theme::meter(ui, self.audio.level(device) * *volume);
+                if let Some(e) = self.audio.error(device) {
+                    ui.colored_label(WARN, e);
+                }
             }
         }
         changed
@@ -491,14 +501,33 @@ impl DirectCastApp {
             });
             ui.end_row();
             let label = ui.label(t("Encoder", "Encodeur"));
+            let choices = [
+                (
+                    false,
+                    Encoder::Nvenc,
+                    t("Windows (automatic)", "Windows (automatique)"),
+                ),
+                (true, Encoder::Nvenc, "ffmpeg, NVENC"),
+                (true, Encoder::X264, "ffmpeg, x264"),
+            ];
+            let config = &mut self.config;
+            // ffmpeg's encoder does not matter without ffmpeg.
+            let chosen = |c: &Config, (with, encoder, _): &(bool, Encoder, &str)| {
+                c.use_ffmpeg == *with && (!with || c.encoder == *encoder)
+            };
+            let now = choices.iter().find(|c| chosen(config, c));
             egui::ComboBox::from_id_salt("encoder")
-                .selected_text(self.config.encoder.label())
+                .selected_text(now.map_or("", |c| c.2))
                 .width(150.0)
                 .show_ui(ui, |ui| {
-                    for e in [Encoder::Nvenc, Encoder::X264] {
-                        save |= ui
-                            .selectable_value(&mut self.config.encoder, e, e.label())
-                            .changed();
+                    for choice in &choices {
+                        if ui
+                            .selectable_label(chosen(config, choice), choice.2)
+                            .clicked()
+                        {
+                            (config.use_ffmpeg, config.encoder) = (choice.0, choice.1);
+                            save = true;
+                        }
                     }
                 })
                 .response

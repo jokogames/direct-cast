@@ -1,6 +1,10 @@
 //! The app's state, and what the buttons of the window start. The views are in `views`.
 
+mod history;
+mod infos;
 mod properties;
+mod shape;
+mod stage;
 mod views;
 
 use crate::lang::t;
@@ -12,13 +16,18 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{self, Config};
+use history::History;
+use infos::Infos;
+
+use crate::audio::Audio;
+use crate::config::{self, Config, Encoder};
 use crate::media::{self, Devices, Media};
-use crate::scene::{Canvas, Renderer, SceneCollection, Source, SourceKind, place};
+use crate::scene::{Canvas, Renderer, SceneCollection, Source};
 use crate::stream::{self, Stream, StreamSettings};
-use crate::sync::{lock, read, write};
+use crate::sync::{lock, read};
 use crate::theme;
-use crate::twitch::{self, Account, DeviceCode, Tokens};
+use crate::twitch::channel::{Book, Category, Info};
+use crate::twitch::{self, Account, DeviceCode, Session, Tokens};
 
 /// Login messages carry the attempt number so a cancelled attempt cannot sign in later.
 enum Msg {
@@ -27,16 +36,23 @@ enum Msg {
     DeviceCode(u64, DeviceCode),
     LoggedIn(u64, Tokens, Account),
     LoginFailed(u64, String),
-    StreamReady { tokens: Tokens, url: String },
+    StreamReady(String),
     StreamFailed(String),
     Devices(Devices),
+    /// The infos of the stream as Twitch has them, then as just changed.
+    Infos(Result<Info, String>),
+    InfosChanged(Result<Info, String>),
+    /// What a search found, after what was searched.
+    Categories(String, Result<Vec<Category>, String>),
+    /// The picture at an address.
+    Picture(String, Option<image::RgbaImage>),
 }
 
 enum Auth {
     Checking,
     LoggedOut,
     WaitingForUser(DeviceCode),
-    LoggedIn { tokens: Tokens, account: Account },
+    LoggedIn(Arc<Session>),
 }
 
 pub struct DirectCastApp {
@@ -47,7 +63,7 @@ pub struct DirectCastApp {
     login_attempt: u64,
     scenes: Arc<RwLock<SceneCollection>>,
     media: Arc<Media>,
-    ffmpeg: Option<PathBuf>,
+    audio: Arc<Audio>,
     devices: Devices,
     /// Revision last written to disk, and when the scenes last changed.
     saved_rev: u64,
@@ -59,7 +75,17 @@ pub struct DirectCastApp {
     preview_frame: u64,
     preview_at: Instant,
     preview_tex: Option<egui::TextureHandle>,
+    /// Its place in the active scene, or `NOTHING`.
     selected_source: usize,
+    /// What the mouse is doing in the preview, and the sources as they were before.
+    drag: Option<shape::Drag>,
+    before_drag: Option<Vec<Source>>,
+    history: History,
+    show_shortcuts: bool,
+    infos: Infos,
+    /// Where the picture is in the window.
+    #[cfg(test)]
+    stage: egui::Rect,
     stream: Option<Stream>,
     stream_starting: bool,
     stream_error: Option<String>,
@@ -77,6 +103,9 @@ pub struct DirectCastApp {
 fn needs_client_id(known: &str) -> bool {
     known.trim().is_empty()
 }
+
+/// A selection no scene is long enough for.
+const NOTHING: usize = usize::MAX / 2;
 
 /// The preview is redrawn at most this often while captures run.
 const PREVIEW_PERIOD: Duration = Duration::from_millis(33);
@@ -118,54 +147,6 @@ fn device_combo(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[S
     changed
 }
 
-/// Where a source is on the canvas: its rectangle before rotation, and its angle.
-#[derive(Clone, Copy)]
-struct Outline {
-    rect: [f32; 4],
-    angle: f32,
-}
-
-impl Outline {
-    fn center(&self) -> egui::Pos2 {
-        let [x, y, w, h] = self.rect;
-        egui::pos2(x + w / 2.0, y + h / 2.0)
-    }
-
-    fn corners(&self) -> [egui::Pos2; 4] {
-        let [_, _, w, h] = self.rect;
-        let turn = egui::emath::Rot2::from_angle(self.angle);
-        [(-w, -h), (w, -h), (w, h), (-w, h)]
-            .map(|(x, y)| self.center() + turn * egui::vec2(x / 2.0, y / 2.0))
-    }
-
-    fn contains(&self, p: egui::Pos2) -> bool {
-        let [_, _, w, h] = self.rect;
-        let back = egui::emath::Rot2::from_angle(-self.angle);
-        let d = back * (p - self.center());
-        d.x.abs() <= w / 2.0 && d.y.abs() <= h / 2.0
-    }
-}
-
-fn outline(src: &Source, renderer: &Renderer, media: &Media) -> Option<Outline> {
-    if matches!(src.kind, SourceKind::Audio { .. }) {
-        return None;
-    }
-    let rect = match renderer.pixels(src, media) {
-        Some(f) => place(src, f.width, f.height).to,
-        // Nothing to show yet: its box.
-        None => [
-            src.x - src.width / 2.0,
-            src.y - src.height / 2.0,
-            src.width,
-            src.height,
-        ],
-    };
-    Some(Outline {
-        rect,
-        angle: src.look.rotation.to_radians(),
-    })
-}
-
 /// Largest size of the canvas's proportions fitting in `avail`.
 fn fit_canvas(avail: egui::Vec2, canvas: Canvas) -> egui::Vec2 {
     let ratio = canvas.width as f32 / canvas.height as f32;
@@ -185,7 +166,7 @@ impl DirectCastApp {
         theme::set_accent(&cc.egui_ctx, config.accent);
         let mut app = Self::with(&cc.egui_ctx, config, config::load_scenes());
         app.persist = true;
-        app.ffmpeg = stream::find_ffmpeg(&app.config.ffmpeg_path);
+        app.infos.book = Book::load();
         app.refresh_devices();
         app.restore_session();
         app
@@ -195,6 +176,7 @@ impl DirectCastApp {
     fn with(ctx: &egui::Context, config: Config, scenes: SceneCollection) -> Self {
         let (tx, rx) = channel();
         let renderer = Renderer::new();
+        let history = History::new(&scenes);
         Self {
             client_id_input: config.twitch_client_id.clone(),
             config,
@@ -203,7 +185,7 @@ impl DirectCastApp {
             login_attempt: 0,
             scenes: Arc::new(RwLock::new(scenes)),
             media: Arc::default(),
-            ffmpeg: None,
+            audio: Arc::default(),
             devices: Devices::default(),
             saved_rev: 1,
             seen_rev: 1,
@@ -214,6 +196,13 @@ impl DirectCastApp {
             preview_at: Instant::now(),
             preview_tex: None,
             selected_source: 0,
+            drag: None,
+            before_drag: None,
+            history,
+            show_shortcuts: false,
+            infos: Infos::default(),
+            #[cfg(test)]
+            stage: egui::Rect::NOTHING,
             stream: None,
             stream_starting: false,
             stream_error: renderer.as_ref().err().map(|e| e.to_string()),
@@ -229,8 +218,7 @@ impl DirectCastApp {
     }
 
     fn refresh_devices(&mut self) {
-        let ffmpeg = self.ffmpeg.clone();
-        self.spawn(move || Msg::Devices(media::list_devices(ffmpeg.as_deref())));
+        self.spawn(|| Msg::Devices(media::list_devices()));
     }
 
     /// Writes the scenes a second after the last change, not at every keystroke.
@@ -283,6 +271,12 @@ impl DirectCastApp {
         });
     }
 
+    fn logged_in(&mut self, tokens: Tokens, account: Account) {
+        let client_id = self.config.twitch_client_id.clone();
+        self.auth = Auth::LoggedIn(Arc::new(Session::new(client_id, tokens, account)));
+        self.fetch_infos();
+    }
+
     fn start_login(&mut self) {
         let client_id = self.client_id_input.trim().to_owned();
         if client_id != self.config.twitch_client_id {
@@ -320,11 +314,12 @@ impl DirectCastApp {
     fn logout(&mut self) {
         self.stop_stream();
         twitch::clear_tokens();
+        self.infos.now = None;
         self.auth = Auth::LoggedOut;
     }
 
     fn start_stream(&mut self) {
-        let Auth::LoggedIn { tokens, .. } = &self.auth else {
+        let Auth::LoggedIn(session) = &self.auth else {
             return;
         };
         if self.renderer.is_none() {
@@ -335,56 +330,52 @@ impl DirectCastApp {
         self.stream_error = None;
         self.stream_notice = None;
         self.stream_starting = true;
-        let client_id = self.config.twitch_client_id.clone();
-        let tokens = tokens.clone();
-        self.spawn(move || {
-            let res = twitch::ensure_valid(&client_id, tokens).and_then(|(t, a)| {
-                let key = twitch::fetch_stream_key(&client_id, &t, &a)?;
-                Ok((t, twitch::ingest_url(&key)))
-            });
-            match res {
-                Ok((tokens, url)) => Msg::StreamReady { tokens, url },
-                Err(e) => Msg::StreamFailed(format!("{e:#}")),
-            }
+        let session = session.clone();
+        self.spawn(move || match session.stream_key() {
+            Ok(key) => Msg::StreamReady(twitch::ingest_url(&key)),
+            Err(e) => Msg::StreamFailed(format!("{e:#}")),
         });
     }
 
     fn launch_pipeline(&mut self, url: String) {
         self.stream_starting = false;
-        if self.ffmpeg.is_none() {
-            self.ffmpeg = stream::find_ffmpeg(&self.config.ffmpeg_path);
-            self.refresh_devices();
-        }
-        let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.stream_error = Some(
-                t("ffmpeg not found. Install it (winget install Gyan.FFmpeg), then restart Direct Cast.", "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg) puis relance Direct Cast.")
-                    .into(),
-            );
-            return;
+        let ffmpeg = if self.config.use_ffmpeg {
+            let Some(found) = self.ffmpeg_to_use() else {
+                self.stream_error = Some(
+                    t("ffmpeg not found. Install it (winget install Gyan.FFmpeg), or stream without it.", "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg), ou diffuse sans lui.")
+                        .into(),
+                );
+                return;
+            };
+            Some(found)
+        } else {
+            None
         };
+        let canvas = read(&self.scenes).canvas;
+        let settings = StreamSettings {
+            ffmpeg,
+            bitrate_kbps: self.config.video_bitrate_kbps,
+            canvas,
+            fps: self.config.fps,
+            url,
+        };
+        let (scenes, media) = (self.scenes.clone(), self.media.clone());
+        match Stream::start(settings, scenes, media, self.audio.clone()) {
+            Ok(s) => self.stream = Some(s),
+            Err(e) => self.stream_error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Where ffmpeg is and what it can encode with here.
+    fn ffmpeg_to_use(&mut self) -> Option<(PathBuf, Encoder)> {
+        let ffmpeg = stream::find_ffmpeg(&self.config.ffmpeg_path)?;
         let (encoder, fell_back) =
             stream::resolve_encoder(self.config.encoder, || stream::nvenc_works(&ffmpeg));
         self.stream_notice = fell_back.then(|| {
             t("NVENC unavailable (NVIDIA driver too old for this ffmpeg): streaming with x264.", "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264.")
                 .into()
         });
-        let (canvas, audio) = {
-            let sc = read(&self.scenes);
-            (sc.canvas, sc.active_scene().audio_inputs())
-        };
-        let settings = StreamSettings {
-            ffmpeg,
-            encoder,
-            bitrate_kbps: self.config.video_bitrate_kbps,
-            canvas,
-            fps: self.config.fps,
-            audio,
-            url,
-        };
-        match Stream::start(settings, self.scenes.clone(), self.media.clone()) {
-            Ok(s) => self.stream = Some(s),
-            Err(e) => self.stream_error = Some(format!("{e:#}")),
-        }
+        Some((ffmpeg, encoder))
     }
 
     fn stop_stream(&mut self) {
@@ -406,7 +397,7 @@ impl DirectCastApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::SessionRestored(tokens, account) => {
-                    self.auth = Auth::LoggedIn { tokens, account };
+                    self.logged_in(tokens, account);
                 }
                 Msg::SessionMissing => self.auth = Auth::LoggedOut,
                 Msg::DeviceCode(n, c) if n == self.login_attempt => {
@@ -414,17 +405,14 @@ impl DirectCastApp {
                 }
                 Msg::LoggedIn(n, tokens, account) if n == self.login_attempt => {
                     twitch::store_tokens(&tokens);
-                    self.auth = Auth::LoggedIn { tokens, account };
+                    self.logged_in(tokens, account);
                 }
                 Msg::LoginFailed(n, e) if n == self.login_attempt => {
                     self.auth = Auth::LoggedOut;
                     self.auth_error = Some(e);
                 }
                 Msg::DeviceCode(..) | Msg::LoggedIn(..) | Msg::LoginFailed(..) => {}
-                Msg::StreamReady { tokens, url } => {
-                    if let Auth::LoggedIn { tokens: t, .. } = &mut self.auth {
-                        *t = tokens;
-                    }
+                Msg::StreamReady(url) => {
                     if self.stream_starting {
                         self.launch_pipeline(url);
                     }
@@ -434,6 +422,10 @@ impl DirectCastApp {
                     self.stream_error = Some(e);
                 }
                 Msg::Devices(d) => self.devices = d,
+                Msg::Infos(got) => self.infos_received(got),
+                Msg::InfosChanged(got) => self.infos_changed(got),
+                Msg::Categories(query, got) => self.categories_received(&query, got),
+                Msg::Picture(url, picture) => self.picture_received(url, picture),
             }
         }
         let ended = self
@@ -494,73 +486,6 @@ impl DirectCastApp {
             }
         }
     }
-
-    /// The preview, where a click picks a source and a drag moves it.
-    fn preview(&mut self, ui: &mut egui::Ui) {
-        let (Some(tex), Some(renderer)) = (&self.preview_tex, &self.renderer) else {
-            return;
-        };
-        let mut sc = write(&self.scenes);
-        let canvas = sc.canvas;
-        let size = fit_canvas(ui.available_size(), canvas);
-        let rect = egui::Rect::from_center_size(ui.available_rect_before_wrap().center(), size);
-        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        ui.painter().image(
-            tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        if self.stream.is_some() {
-            // On air: the whole picture is outlined in red.
-            let red = egui::Stroke::new(3.0, theme::LIVE);
-            ui.painter()
-                .rect_stroke(rect, 0.0, red, egui::StrokeKind::Outside);
-        }
-        let scale = rect.width() / canvas.width as f32;
-        let to_canvas = |p: egui::Pos2| ((p - rect.min) / scale).to_pos2();
-        let media = self.media.clone();
-
-        if (response.clicked() || response.drag_started())
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            let p = to_canvas(p);
-            let hit = sc
-                .active_scene()
-                .sources
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, s)| s.visible)
-                .find(|(_, s)| outline(s, renderer, &media).is_some_and(|o| o.contains(p)))
-                .map(|(i, _)| i);
-            if let Some(i) = hit {
-                self.selected_source = i;
-            }
-        }
-        let selected = self.selected_source;
-        if response.dragged() {
-            let d = response.drag_delta() / scale;
-            if let Some(src) = sc.active_scene_mut().sources.get_mut(selected)
-                && !matches!(src.kind, SourceKind::Audio { .. })
-                && !src.locked
-                && d != egui::Vec2::ZERO
-            {
-                src.x = (src.x + d.x).clamp(0.0, canvas.width as f32);
-                src.y = (src.y + d.y).clamp(0.0, canvas.height as f32);
-                sc.revision += 1;
-            }
-        }
-        if let Some(src) = sc.active_scene().sources.get(selected)
-            && let Some(o) = outline(src, renderer, &media)
-        {
-            let corners = o.corners().map(|p| rect.min + p.to_vec2() * scale);
-            let line = egui::Stroke::new(2.0, theme::accent_light());
-            ui.painter()
-                .with_clip_rect(rect.expand(2.0))
-                .add(egui::Shape::closed_line(corners.to_vec(), line));
-        }
-    }
 }
 
 impl eframe::App for DirectCastApp {
@@ -571,11 +496,16 @@ impl eframe::App for DirectCastApp {
             let sc = read(&self.scenes);
             self.media
                 .sync_captures(sc.canvas, self.config.fps, &sc.wanted_captures());
-            sc.active_scene().is_live()
+            let audio = sc.wanted_audio();
+            self.audio.sync(&audio);
+            // Meters move by themselves, like captures.
+            sc.active_scene().is_live() || !audio.is_empty()
         };
         self.save_scenes_when_idle(false);
         self.update_preview(&ctx);
 
+        self.keyboard(&ctx);
+        self.follow_scene();
         self.show(ui);
 
         if live {
@@ -596,6 +526,28 @@ impl Drop for DirectCastApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio;
+    use crate::scene::SourceKind;
+
+    impl DirectCastApp {
+        fn pretend_login(&mut self) {
+            if matches!(self.auth, Auth::LoggedIn(_)) {
+                return;
+            }
+            let tokens = Tokens {
+                access_token: String::new(),
+                refresh_token: String::new(),
+            };
+            let account = Account {
+                user_id: "1".into(),
+                login: "jokogames".into(),
+                can_edit: true,
+            };
+            let session = Session::new(String::new(), tokens, account);
+            self.auth = Auth::LoggedIn(Arc::new(session));
+            self.infos = infos::example();
+        }
+    }
 
     #[test]
     fn fit_canvas_limits_by_height_on_wide_area() {
@@ -646,18 +598,23 @@ mod tests {
         for name in ["Pause", "Discussion"] {
             scenes.scenes.push(crate::scene::Scene::empty(name));
         }
-        let mic = SourceKind::Audio {
-            device: "Micro".into(),
-            volume: 1.0,
-        };
-        scenes.scenes[0]
-            .sources
-            .push(Source::new("Micro", mic, canvas));
+        for (name, device) in [("Micro", "Micro"), ("Son du PC", audio::DESKTOP)] {
+            let kind = SourceKind::Audio {
+                device: device.into(),
+                volume: 1.0,
+            };
+            scenes.scenes[0]
+                .sources
+                .push(Source::new(name, kind, canvas));
+        }
+        scenes.scenes[0].sources[1].visible = false;
         for (shot, size, login) in [
             ("main", [1400.0, 820.0], false),
             ("small", [960.0, 600.0], false),
             ("tall", [1400.0, 1500.0], false),
             ("login", [1400.0, 820.0], true),
+            ("infos", [1366.0, 768.0], false),
+            ("shortcuts", [1366.0, 900.0], false),
         ] {
             let mut builder = egui_kittest::Harness::builder()
                 .with_size(size)
@@ -665,13 +622,29 @@ mod tests {
             if shots.is_some() {
                 builder = builder.wgpu();
             }
-            let scenes = scenes.clone();
+            let mut scenes = scenes.clone();
+            if shot == "small" {
+                // A source that fills the picture, with everything that shows at its edges.
+                let kind = SourceKind::Image {
+                    path: "logo/icon-512.png".into(),
+                };
+                let mut full = Source::new("Fond", kind, canvas);
+                full.look.fit = crate::scene::Fit::Cover;
+                (full.look.rounding, full.look.border) = (0.3, 12.0);
+                scenes.scenes[0].sources.insert(0, full);
+            }
             let mut app: Option<DirectCastApp> = None;
             let mut harness = builder.build_ui(move |ui| {
                 let app = app.get_or_insert_with(|| {
                     DirectCastApp::with(ui.ctx(), Config::default(), scenes.clone())
                 });
                 app.show_login = login;
+                if shot != "login" {
+                    app.pretend_login();
+                    app.infos.open = shot == "infos";
+                    app.show_shortcuts = shot == "shortcuts";
+                }
+                app.audio.pretend(audio::DESKTOP, 0.3);
                 app.update_preview(&ui.ctx().clone());
                 app.show(ui);
             });
