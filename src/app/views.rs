@@ -301,8 +301,7 @@ impl DirectCastApp {
                 .color(MUTED),
             );
         }
-        let error = self.stream_error.as_deref();
-        if let Some(text) = error.or(self.stream_notice.as_deref()) {
+        if let Some(text) = &self.stream_error {
             let text = format!("{}  {text}", icon::WARNING);
             ui.add(egui::Label::new(RichText::new(&text).color(WARN)).truncate())
                 .on_hover_text(&text);

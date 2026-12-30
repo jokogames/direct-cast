@@ -34,6 +34,6 @@ L'onglet « Chat » du panneau de droite. L'app écoute par EventSub en WebSocke
 
 ## Diffusion
 
-La clé est récupérée à chaque démarrage via `GET helix/streams/key`, puis envoyée à `rtmp://live.twitch.tv/app/<clé>` (serveur d'ingestion choisi automatiquement par Twitch). La clé n'apparaît jamais dans l'interface : elle est masquée dans le journal ffmpeg.
+La clé est récupérée à chaque démarrage via `GET helix/streams/key`, puis envoyée à `rtmp://live.twitch.tv/app/<clé>` (serveur d'ingestion choisi automatiquement par Twitch). La clé n'apparaît jamais dans l'interface : elle est masquée dans le journal.
 
-Réglages : résolution de 854×480 à 1920×1080 (1280×720 par défaut), 30 ou 60 i/s, GOP 2 s, CBR (3000 kb/s par défaut, jusqu'à 8000), AAC 160 kb/s (128 par ffmpeg), silencieux sans entrée audio.
+Réglages : résolution de 854×480 à 1920×1080 (1280×720 par défaut), 30 ou 60 i/s, GOP 2 s, CBR (3000 kb/s par défaut, jusqu'à 8000), AAC 160 kb/s, silencieux sans entrée audio.

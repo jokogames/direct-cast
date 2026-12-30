@@ -9,7 +9,7 @@ use egui_phosphor::regular as icon;
 
 use super::views::kind_icon;
 use super::{DirectCastApp, device_combo, file_name, pick_image};
-use crate::config::{Config, Encoder, FPS_CHOICES};
+use crate::config::FPS_CHOICES;
 use crate::hotkeys::Combo;
 use crate::lang::t;
 use crate::scene::{
@@ -337,9 +337,7 @@ fn look_properties(ui: &mut egui::Ui, look: &mut Look, canvas: Canvas) -> bool {
 /// Encoders under the names people know rather than those of Windows.
 pub(super) fn encoder_label(name: &str) -> String {
     let known = |words: &[&str]| words.iter().any(|w| name.contains(w));
-    if known(&["ffmpeg"]) {
-        name.to_owned()
-    } else if known(&["NVIDIA"]) {
+    if known(&["NVIDIA"]) {
         "NVENC (NVIDIA)".into()
     } else if known(&["AMD"]) {
         "AMF (AMD)".into()
@@ -644,38 +642,22 @@ impl DirectCastApp {
             ui.end_row();
             let label = ui.label(t("Encoder", "Encodeur"));
             let config = &mut self.config;
-            let best = t("Automatic", "Automatique").to_owned();
-            // With ffmpeg or not, ffmpeg's encoder, that of Windows, and what to show.
-            let mut choices = vec![(false, Encoder::Nvenc, String::new(), best)];
-            for name in &self.devices.encoders {
-                let shown = encoder_label(name);
-                choices.push((false, Encoder::Nvenc, name.clone(), shown));
-            }
-            for (encoder, shown) in [
-                (Encoder::Nvenc, "ffmpeg, NVENC"),
-                (Encoder::X264, "ffmpeg, x264"),
-            ] {
-                choices.push((true, encoder, String::new(), shown.to_owned()));
-            }
-            let is_chosen = |c: &Config, (with, encoder, name, _): &(bool, Encoder, String, _)| {
-                let same = match with {
-                    true => c.encoder == *encoder,
-                    false => c.windows_encoder == *name,
-                };
-                c.use_ffmpeg == *with && same
+            let label_of = |name: &str| match name {
+                "" => t("Automatic", "Automatique").to_owned(),
+                name => encoder_label(name),
             };
-            let now = choices.iter().find(|c| is_chosen(config, c));
-            // One chosen earlier may be gone, with its graphics card.
-            let shown = now.map_or(encoder_label(&config.windows_encoder), |c| c.3.clone());
+            let wanted = &mut config.windows_encoder;
             egui::ComboBox::from_id_salt("encoder")
-                .selected_text(shown)
+                .selected_text(label_of(wanted))
                 .width(150.0)
                 .show_ui(ui, |ui| {
-                    for choice in &choices {
-                        let chosen = is_chosen(config, choice);
-                        if ui.selectable_label(chosen, &choice.3).clicked() {
-                            (config.use_ffmpeg, config.encoder) = (choice.0, choice.1);
-                            config.windows_encoder.clone_from(&choice.2);
+                    let all = self.devices.encoders.iter().map(String::as_str);
+                    for name in std::iter::once("").chain(all) {
+                        if ui
+                            .selectable_label(wanted == name, label_of(name))
+                            .clicked()
+                        {
+                            *wanted = name.to_owned();
                             save = true;
                         }
                     }

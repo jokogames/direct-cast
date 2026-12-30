@@ -28,23 +28,13 @@ pub const FPS_CHOICES: [u32; 2] = [30, 60];
 /// The bitrates of sound that Windows encodes, in kb/s: Twitch takes no more than 160.
 pub const AUDIO_CHOICES: [u32; 3] = [96, 128, 160];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Encoder {
-    Nvenc,
-    X264,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Not a secret: public clients have no secret at all.
     pub twitch_client_id: String,
-    /// Stream through ffmpeg, as before Direct Cast did it all by itself.
-    pub use_ffmpeg: bool,
-    /// The encoder of Windows to use without ffmpeg, by its name; empty for the best one.
+    /// The encoder of Windows to use, by its name; empty for the best one.
     pub windows_encoder: String,
-    /// What ffmpeg encodes with.
-    pub encoder: Encoder,
     pub video_bitrate_kbps: u32,
     /// The bitrate of recordings: the disk takes much more than the network.
     pub record_kbps: u32,
@@ -56,8 +46,6 @@ pub struct Config {
     pub fps: u32,
     /// Show the infos of the stream before it starts.
     pub check_infos: bool,
-    /// Empty means auto-detect.
-    pub ffmpeg_path: String,
     /// The color of the interface.
     pub accent: Accent,
     /// Keys that act whatever program is in front.
@@ -68,16 +56,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             twitch_client_id: builtin_client_id().to_owned(),
-            use_ffmpeg: false,
             windows_encoder: String::new(),
-            encoder: Encoder::Nvenc,
             video_bitrate_kbps: 3000,
             record_kbps: 12_000,
             audio_kbps: 160,
             separate_tracks: false,
             fps: 30,
             check_infos: true,
-            ffmpeg_path: String::new(),
             accent: Accent::default(),
             shortcuts: Shortcuts::default(),
         }
@@ -177,14 +162,15 @@ mod tests {
     #[test]
     fn missing_file_gives_defaults() {
         let c = Config::parse(None, None);
-        assert_eq!(c.encoder, Encoder::Nvenc);
+        assert_eq!(c.windows_encoder, "");
         assert_eq!(c.video_bitrate_kbps, 3000);
     }
 
     #[test]
     fn partial_file_keeps_other_defaults() {
-        let c = Config::parse(Some("encoder = \"X264\""), None);
-        assert_eq!(c.encoder, Encoder::X264);
+        // The first setting is of versions that went through ffmpeg.
+        let c = Config::parse(Some("use_ffmpeg = true\nfps = 60"), None);
+        assert_eq!(c.fps, 60);
         assert_eq!(c.video_bitrate_kbps, 3000);
     }
 
@@ -235,8 +221,6 @@ mod tests {
         let c = Config {
             accent: Accent::Green,
             twitch_client_id: "abc".into(),
-            use_ffmpeg: true,
-            encoder: Encoder::X264,
             video_bitrate_kbps: 4500,
             record_kbps: 20_000,
             audio_kbps: 96,
@@ -244,7 +228,6 @@ mod tests {
             windows_encoder: "NVIDIA H.264 Encoder MFT".into(),
             fps: 60,
             check_infos: false,
-            ffmpeg_path: r"C:\ffmpeg\ffmpeg.exe".into(),
             shortcuts: Shortcuts {
                 record: "Ctrl+Shift+F9".parse().ok(),
                 ..Default::default()

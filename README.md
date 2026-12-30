@@ -17,10 +17,10 @@ En cours, après la 0.3 :
 - enregistrement en MP4 dans Vidéos/Direct Cast, en stream ou non, avec son propre débit et, au choix, une piste pour les micros et une pour le PC ;
 - transitions entre les scènes (coupe, fondu, glissement), pour l'image et le son ;
 - raccourcis globaux, qui marchent pendant un jeu : stream, enregistrement, micros, scènes ;
-- diffusion de 854×480 à 1920×1080, à 30 ou 60 i/s, de 1000 à 8000 kb/s, avec l'encodeur de la carte graphique (NVENC, AMF, Quick Sync) ou du processeur, choisi par son nom (ou ffmpeg).
+- diffusion de 854×480 à 1920×1080, à 30 ou 60 i/s, de 1000 à 8000 kb/s, avec l'encodeur de la carte graphique (NVENC, AMF, Quick Sync) ou du processeur, choisi par son nom.
 
 ## Lancer
 
-`./run.ps1` (en release ; `-Debug`, `-Test` et les autres options : `./run.ps1 -Help`), se connecter, puis « Démarrer le stream ». Rien d'autre à installer. Pour passer par ffmpeg (Réglages, Encodeur) : `winget install Gyan.FFmpeg`.
+`./run.ps1` (en release ; `-Debug`, `-Test` et les autres options : `./run.ps1 -Help`), se connecter, puis « Démarrer le stream ». Rien d'autre à installer.
 
 Documentation : [docs/](docs/README.md).

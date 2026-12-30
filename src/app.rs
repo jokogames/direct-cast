@@ -23,13 +23,13 @@ use history::History;
 use infos::Infos;
 
 use crate::audio::Audio;
-use crate::config::{self, Config, Encoder};
+use crate::config::{self, Config};
 use crate::hotkeys::{Action, Combo};
 use crate::media::{self, Devices, Media};
 #[cfg(windows)]
 use crate::native;
 use crate::scene::{Canvas, Renderer, SceneCollection, Source};
-use crate::stream::{self, Stream, StreamSettings};
+use crate::stream::{Stream, StreamSettings};
 use crate::sync::{lock, read, write};
 use crate::theme;
 use crate::twitch::channel::{Book, Category, Info};
@@ -117,7 +117,6 @@ pub struct DirectCastApp {
     recorded: Option<PathBuf>,
     stream_starting: bool,
     stream_error: Option<String>,
-    stream_notice: Option<String>,
     show_log: bool,
     show_login: bool,
     /// Whether settings and scenes are written to disk (not in tests).
@@ -254,7 +253,6 @@ impl DirectCastApp {
             recorded: None,
             stream_starting: false,
             stream_error: renderer.as_ref().err().map(|e| e.to_string()),
-            stream_notice: None,
             renderer: renderer.ok(),
             show_log: false,
             show_login: false,
@@ -378,7 +376,6 @@ impl DirectCastApp {
             return;
         }
         self.stream_error = None;
-        self.stream_notice = None;
         self.stream_starting = true;
         let session = session.clone();
         self.spawn(move || match session.stream_key() {
@@ -389,21 +386,8 @@ impl DirectCastApp {
 
     fn launch_pipeline(&mut self, url: String) {
         self.stream_starting = false;
-        let ffmpeg = if self.config.use_ffmpeg {
-            let Some(found) = self.ffmpeg_to_use() else {
-                self.stream_error = Some(
-                    t("ffmpeg not found. Install it (winget install Gyan.FFmpeg), or stream without it.", "ffmpeg introuvable. Installe-le (winget install Gyan.FFmpeg), ou diffuse sans lui.")
-                        .into(),
-                );
-                return;
-            };
-            Some(found)
-        } else {
-            None
-        };
         let canvas = read(&self.scenes).canvas;
         let settings = StreamSettings {
-            ffmpeg,
             bitrate_kbps: self.config.video_bitrate_kbps,
             canvas,
             fps: self.config.fps,
@@ -418,18 +402,6 @@ impl DirectCastApp {
             Ok(s) => self.stream = Some(s),
             Err(e) => self.stream_error = Some(format!("{e:#}")),
         }
-    }
-
-    /// Where ffmpeg is and what it can encode with here.
-    fn ffmpeg_to_use(&mut self) -> Option<(PathBuf, Encoder)> {
-        let ffmpeg = stream::find_ffmpeg(&self.config.ffmpeg_path)?;
-        let (encoder, fell_back) =
-            stream::resolve_encoder(self.config.encoder, || stream::nvenc_works(&ffmpeg));
-        self.stream_notice = fell_back.then(|| {
-            t("NVENC unavailable (NVIDIA driver too old for this ffmpeg): streaming with x264.", "NVENC indisponible (pilote NVIDIA trop ancien pour ce ffmpeg) : diffusion en x264.")
-                .into()
-        });
-        Some((ffmpeg, encoder))
     }
 
     fn stop_stream(&mut self) {
@@ -452,7 +424,6 @@ impl DirectCastApp {
         let name = format!("{}.mp4", crate::native::local_time());
         let path = config::recordings_dir()?.join(name);
         let settings = StreamSettings {
-            ffmpeg: None,
             bitrate_kbps: self.config.record_kbps,
             canvas: read(&self.scenes).canvas,
             fps: self.config.fps,

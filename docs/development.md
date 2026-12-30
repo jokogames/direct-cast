@@ -1,6 +1,6 @@
 # Développement
 
-Prérequis : Rust stable (MSVC), Windows, ffmpeg dans le PATH (`winget install Gyan.FFmpeg`) ou `ffmpeg.exe` à côté de l'exécutable.
+Prérequis : Rust stable (MSVC), Windows.
 
 ```powershell
 ./run.ps1          # l'application, en release
@@ -11,7 +11,7 @@ Prérequis : Rust stable (MSVC), Windows, ffmpeg dans le PATH (`winget install G
 
 `./run.ps1 -Help` liste les options ; `./run.sh` fait la même chose sous Linux et macOS.
 
-Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial), ou DejaVu sous Linux, où les tests passent aussi. Ceux qui lancent ffmpeg (mire, encodage d'une scène dans un fichier) ne font rien s'il n'est pas installé.
+Les tests du compositeur lisent les polices système de Windows (Segoe UI ou Arial), ou DejaVu sous Linux, où les tests passent aussi.
 
 CI et publication : voir [deploy.md](deploy.md).
 

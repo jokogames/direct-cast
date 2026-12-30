@@ -11,10 +11,10 @@
 | `scene/draw.rs` | Compositeur CPU (`Renderer`), qui produit une image RGBA à la taille du canevas (`Canvas`). |
 | `media.rs` | Pixels des sources raster : images décodées une fois et gardées, captures filmées chacune sur son thread, mire de test. |
 | `native/` | Ce que Windows donne directement : écrans (duplication du bureau, plus le curseur), fenêtres (Windows Graphics Capture), webcams (Media Foundation). Le seul endroit avec de l'`unsafe`. |
-| `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, lui sert le son mixé par une connexion locale, lit son journal. |
+| `stream.rs` | Démarre et arrête un flux ou un enregistrement, avec ses compteurs, son journal et son bilan (`last-stream.log`). |
 | `audio.rs` | Entrées audio écoutées, niveaux, mixage à 48 kHz stéréo. La capture elle-même est dans `native/sound.rs` (WASAPI). |
 | `audio/filters.rs`, `app/sound.rs` | Ce qui est fait à chaque entrée avant le mixage, et l'onglet Micro, son qui le règle. |
-| `stream/direct.rs` | Diffusion et enregistrement sans ffmpeg : cadence, encodeurs de Windows (`native/encode.rs`), mise en ordre et envoi. |
+| `stream/direct.rs` | Diffusion et enregistrement : cadence, encodeurs de Windows (`native/encode.rs`), mise en ordre et envoi. |
 | `h264.rs`, `rtmp.rs` | Mise en forme H.264 et AAC pour RTMP, et le protocole lui-même. |
 | `app/stage.rs`, `app/shape.rs`, `app/history.rs` | L'aperçu à la souris et au clavier, sa géométrie (aimantation, poignées), annuler et rétablir. |
 | `app/infos.rs`, `twitch/channel.rs` | Infos du stream : bandeau, fenêtre, préréglages, appels à Twitch. |
@@ -30,7 +30,7 @@
 - **UI** : egui. Ne fait jamais d'appel réseau ; reçoit les résultats des tâches de fond par un canal `mpsc` et redemande un rendu.
 - **Tâches de fond** : un thread par appel Twitch (connexion, restauration de session, récupération de la clé).
 - **Captures** : un thread par chose filmée, qui garde la dernière image et recommence seul après un problème.
-- **Flux** : un thread compose et écrit les images dans stdin de ffmpeg, cadencé sur l'heure de départ ; un second lit stderr de ffmpeg pour le journal ; un troisième mixe le son sur la même horloge.
+- **Flux** : un thread compose et compresse les images, cadencé sur l'heure de départ ; un second mixe et compresse le son sur la même horloge ; un troisième remet les deux dans l'ordre et les envoie.
 - **Son** : un thread par entrée utilisée par une scène, arrêté quand plus aucune ne s'en sert. Il applique aussi les filtres. Un de plus joue les micros écoutés, s'il y en a.
 - **Enregistrement** : les mêmes threads que le flux, en double, avec leur propre encodeur : l'un peut s'arrêter ou échouer sans toucher à l'autre. Chacun écoute le mixage à son rythme (`audio::Listener`).
 - **Chat** : un thread qui écoute, et se reconnecte seul.
@@ -47,6 +47,6 @@ Les captures sont partagées par ce qu'elles filment (deux sources sur la même 
 ```
 captures natives (écran, fenêtre) ─┐
 images ───────────────────────────┤
-SceneCollection ─► Renderer (CPU, RGBA) ─► stdin ffmpeg ─► h264_nvenc | libx264 ─┐
-WASAPI (son du PC, micros) ─► Audio::mix ─► TCP local ─► ffmpeg ─► AAC ───────┴─► FLV/RTMP ─► Twitch
+SceneCollection ─► Renderer (CPU, RGBA) ─► H.264 (Media Foundation) ─┐
+WASAPI (son du PC, micros) ─► Audio::mix ─► AAC (Media Foundation) ───┴─► RTMP ─► Twitch, ou MP4
 ```

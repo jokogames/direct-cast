@@ -454,7 +454,6 @@ mod tests {
         let media = Arc::new(Media::default());
         media.sync_captures(canvas, 60, &scenes.wanted_captures());
         let settings = StreamSettings {
-            ffmpeg: None,
             bitrate_kbps: 3000,
             canvas,
             fps: 60,
