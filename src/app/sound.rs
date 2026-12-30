@@ -1,4 +1,4 @@
-//! The sound tab: what is heard in the scene, each with its settings, then what holds for all.
+//! The microphone and sound tab: what is heard in the scene, each with its settings, then what holds for all.
 
 use eframe::egui;
 use egui_phosphor::regular as icon;
@@ -9,7 +9,7 @@ use super::{DirectCastApp, device_combo};
 use crate::audio::{APP, DELAY_MAX, DESKTOP, Desk, Filters, OUTPUT, decibels, is_played};
 use crate::config::AUDIO_CHOICES;
 use crate::lang::t;
-use crate::scene::{SceneCollection, SourceKind};
+use crate::scene::{SceneCollection, Source, SourceKind};
 use crate::sync::write;
 use crate::theme::{self, WARN};
 
@@ -180,24 +180,36 @@ impl DirectCastApp {
         let mut sc = write(&scenes);
         let sc: &mut SceneCollection = &mut sc;
         let (active, mut changed) = (sc.active, false);
-        let mut empty = true;
+        if !sc.active_scene().has_microphone() {
+            let add = |ui: &mut egui::Ui| self.microphones_to_add(ui);
+            let title = t("Microphone", "Micro");
+            if let Some(device) = theme::card(ui, icon::MICROPHONE, title, add) {
+                self.add_sound(sc, title, device);
+                changed = true;
+            }
+        }
         for (i, src) in sc.scenes[active].sources.iter_mut().enumerate() {
             let symbol = kind_icon(&src.kind);
             let SourceKind::Audio { device, volume } = &mut src.kind else {
                 continue;
             };
-            empty = false;
             theme::card(ui, symbol, &src.name, |ui| {
                 ui.push_id(("sound", i), |ui| {
                     changed |= self.input(ui, device, volume, &mut src.visible, &mut sc.desk);
                 });
             });
         }
-        if empty {
-            ui.label(t(
-                "No sound in this scene: add PC sound or a microphone to its sources.",
-                "Aucun son dans cette scène : ajoute le son du PC ou un micro à ses sources.",
-            ));
+        let sources = &sc.active_scene().sources;
+        let heard =
+            |s: &Source| matches!(&s.kind, SourceKind::Audio { device, .. } if is_played(device));
+        if !sources.iter().any(heard) {
+            let title = t("PC sound", "Son du PC");
+            let add = t("Add the computer's sound", "Ajouter le son de l'ordinateur");
+            let add = format!("{}  {add}", icon::PLUS);
+            if theme::card(ui, icon::SPEAKER_HIGH, title, |ui| ui.button(add).clicked()) {
+                self.add_sound(sc, title, DESKTOP.into());
+                changed = true;
+            }
         }
         theme::card(ui, icon::HEADPHONES, t("Monitoring", "Écoute"), |ui| {
             changed |= self.monitoring(ui, &mut sc.desk);
@@ -220,6 +232,44 @@ impl DirectCastApp {
         });
     }
 
+    /// What to show while the scene has no microphone: a button for each one plugged in; the one
+    /// picked.
+    fn microphones_to_add(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let mut picked = None;
+        if self.devices.audio.is_empty() {
+            ui.label(t(
+                "No microphone found: plug one in, then refresh.",
+                "Aucun micro trouvé : branches-en un, puis actualise.",
+            ));
+        } else {
+            ui.label(t(
+                "Viewers do not hear you: this scene has no microphone. Add yours to get its settings.",
+                "On ne t'entend pas : cette scène n'a pas de micro. Ajoute le tien pour avoir ses réglages.",
+            ));
+        }
+        for name in &self.devices.audio {
+            let label = format!("{}  {name}", icon::PLUS);
+            let size = egui::vec2(ui.available_width(), 32.0);
+            let button = egui::Button::new(label).fill(theme::accent()).truncate();
+            if ui.add(button.min_size(size)).clicked() {
+                picked = Some(name.clone());
+            }
+        }
+        self.refresh_button(ui);
+        picked
+    }
+
+    fn add_sound(&mut self, sc: &mut SceneCollection, name: &str, device: String) {
+        let canvas = sc.canvas;
+        let kind = SourceKind::Audio {
+            device,
+            volume: 1.0,
+        };
+        let sources = &mut sc.active_scene_mut().sources;
+        sources.push(Source::new(name, kind, canvas));
+        self.selected_source = sources.len() - 1;
+    }
+
     /// One input: its level, what decides if it is heard, and its filters.
     fn input(
         &mut self,
@@ -231,7 +281,17 @@ impl DirectCastApp {
     ) -> bool {
         let voice = !is_played(device);
         let mut changed = self.sound_device(ui, device);
-        let level = self.audio.level(device) * *volume;
+        let off = voice && self.audio.is_muted();
+        let level = self.audio.heard_level(device) * *volume;
+        if off {
+            let back = t("Microphone off: turn it on", "Micro coupé : le remettre");
+            let back = format!("{}  {back}", icon::MICROPHONE_SLASH);
+            let size = egui::vec2(ui.available_width(), 32.0);
+            let button = egui::Button::new(back).fill(theme::LIVE).min_size(size);
+            if ui.add(button).clicked() {
+                self.audio.mute(false);
+            }
+        }
         theme::meter(ui, level);
         changed |= percent(ui, "Volume", volume, 2.0);
         let known = desk.inputs.get(device);

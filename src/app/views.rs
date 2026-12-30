@@ -191,12 +191,32 @@ impl DirectCastApp {
                     self.show_log = !self.show_log;
                 }
                 self.history_buttons(ui);
-                self.mute_button(ui);
+                self.microphone_buttons(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     self.status(ui);
                 });
             });
         });
+    }
+
+    /// Opens the tab where a source is set, unless the chat is being read.
+    fn show_source_tab(&mut self, kind: &SourceKind) {
+        if self.tab() != Tab::Chat {
+            self.show_tab(match kind {
+                SourceKind::Audio { .. } => Tab::Sound,
+                _ => Tab::Settings,
+            });
+        }
+    }
+
+    /// The microphones: cut or not, and the way to their settings.
+    fn microphone_buttons(&mut self, ui: &mut egui::Ui) {
+        let settings = t("Mic settings", "Réglages micro");
+        let button = egui::Button::new(format!("{}  {settings}", icon::FADERS));
+        if ui.add(button.min_size(egui::vec2(0.0, 28.0))).clicked() {
+            self.show_tab(Tab::Sound);
+        }
+        self.mute_button(ui);
     }
 
     /// Cuts every microphone, or gives them back.
@@ -415,14 +435,17 @@ impl DirectCastApp {
                             actions: &[lock, shown],
                             level: sound.map(|d| {
                                 if src.visible {
-                                    self.audio.level(d)
+                                    self.audio.heard_level(d)
                                 } else {
                                     0.0
                                 }
                             }),
                         };
                         match ui.push_id(i, |ui| theme::row(ui, row)).inner {
-                            Some(theme::RowClick::Row) => self.selected_source = i,
+                            Some(theme::RowClick::Row) => {
+                                self.selected_source = i;
+                                self.show_source_tab(&src.kind);
+                            }
                             Some(theme::RowClick::Action(0)) => {
                                 src.locked = !src.locked;
                                 changed = true;
@@ -439,6 +462,7 @@ impl DirectCastApp {
                     let add = format!("{}  {}", icon::PLUS, t("Add", "Ajouter"));
                     ui.menu_button(add, |ui| {
                         if let Some(src) = self.new_source_menu(ui, canvas) {
+                            self.show_source_tab(&src.kind);
                             scene.sources.push(src);
                             self.selected_source = scene.sources.len() - 1;
                             changed = true;

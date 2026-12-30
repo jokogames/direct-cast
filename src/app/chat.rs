@@ -147,7 +147,7 @@ impl DirectCastApp {
         };
         let mut tabs = vec![
             (Tab::Settings, t("Settings", "Réglages").to_owned()),
-            (Tab::Sound, t("Sound", "Son").to_owned()),
+            (Tab::Sound, t("Mic, sound", "Micro, son").to_owned()),
         ];
         if matches!(self.auth, Auth::LoggedIn(_)) {
             tabs.push((Tab::Chat, format!("Chat{unread}")));

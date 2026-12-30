@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::Desk;
+use crate::audio::{Desk, is_played};
 use crate::hotkeys::Combo;
 
 pub use draw::{Renderer, fit_in_box, place};
@@ -282,6 +282,12 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub fn has_microphone(&self) -> bool {
+        let voice =
+            |s: &Source| matches!(&s.kind, SourceKind::Audio { device, .. } if !is_played(device));
+        self.sources.iter().any(voice)
+    }
+
     pub fn empty(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

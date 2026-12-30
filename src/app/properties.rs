@@ -449,14 +449,9 @@ impl DirectCastApp {
                     ui.colored_label(WARN, e);
                 }
             }
-            SourceKind::Audio { device, volume } => {
-                changed |= self.sound_device(ui, device);
-                changed |= percent(ui, "Volume", volume, 2.0);
-                theme::meter(ui, self.audio.level(device) * *volume);
-                if let Some(e) = self.audio.error(device) {
-                    ui.colored_label(WARN, e);
-                }
-                let more = t("More sound settings", "Plus de réglages du son");
+            // One place only for everything about sound: its own tab.
+            SourceKind::Audio { .. } => {
+                let more = t("Sound settings", "Réglages du son");
                 if ui.button(format!("{}  {more}", icon::FADERS)).clicked() {
                     self.show_tab(super::Tab::Sound);
                 }
@@ -576,7 +571,9 @@ impl DirectCastApp {
         for (label, id, combo) in [
             ("Stream", "stream", &mut keys.stream),
             (t("Record", "Enregistrer"), "record", &mut keys.record),
-            (t("Mute mics", "Micros"), "mute", &mut keys.mute),
+            (t("Mic off", "Couper micro"), "cut", &mut keys.cut_mics),
+            (t("Mic on", "Remettre"), "open", &mut keys.open_mics),
+            (t("Mic on/off", "Micro on/off"), "mute", &mut keys.mute),
             (t("Next scene", "Scène suiv."), "next", &mut keys.next_scene),
             (
                 t("Prev. scene", "Scène préc."),

@@ -496,7 +496,8 @@ impl DirectCastApp {
             Action::Stream => {}
             Action::Record if self.recording.is_some() => self.stop_recording(),
             Action::Record => self.start_recording(),
-            Action::Mute => self.audio.mute(!self.audio.is_muted()),
+            // Already done where the key was heard.
+            Action::Mute | Action::CutMics | Action::OpenMics => {}
             Action::NextScene | Action::PreviousScene | Action::Scene(_) => {
                 let mut sc = write(&self.scenes);
                 let (n, at) = (sc.scenes.len(), sc.active);
@@ -527,9 +528,15 @@ impl DirectCastApp {
             return;
         }
         self.taken.clear();
-        let send = self.sender();
+        let (send, audio) = (self.sender(), self.audio.clone());
+        let tell = move |p| {
+            if let native::Pressed::Do(action) = &p {
+                audio.obey(action);
+            }
+            send(Msg::Key(p));
+        };
         self.hotkeys
-            .get_or_insert_with(|| native::Hotkeys::new(move |p| send(Msg::Key(p))))
+            .get_or_insert_with(|| native::Hotkeys::new(tell))
             .set(wanted.clone());
         self.asked_keys = wanted;
     }
@@ -753,6 +760,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_microphone_is_one_click_away_from_the_sound_tab() {
+        use egui_kittest::kittest::Queryable;
+        use egui_phosphor::regular as icon;
+        let scenes = SceneCollection::with_test_scene();
+        let mut app: Option<DirectCastApp> = None;
+        let kept = Arc::new(std::sync::Mutex::new(None));
+        let seen = kept.clone();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1366.0, 900.0])
+            .with_context_setup(theme::apply)
+            .build_ui(move |ui| {
+                let app = app.get_or_insert_with(|| {
+                    let app = DirectCastApp::with(ui.ctx(), Config::default(), scenes.clone());
+                    *seen.lock().unwrap() = Some(app.scenes.clone());
+                    app
+                });
+                app.devices.audio = vec!["Yeti".into()];
+                app.show(ui);
+            });
+        harness.run_steps(2);
+        let settings = format!("{}  {}", icon::FADERS, t("Mic settings", "Réglages micro"));
+        harness.get_by_label(&settings).click();
+        harness.run_steps(2);
+        let add = format!("{}  Yeti", icon::PLUS);
+        harness.get_by_label(&add).click();
+        harness.run_steps(2);
+        let scenes = kept.lock().unwrap().clone().unwrap();
+        assert!(crate::sync::read(&scenes).active_scene().has_microphone());
+        assert!(harness.query_by_label(&add).is_none());
+        harness.get_by_label(t("Noise reduction", "Réduction de bruit"));
+    }
+
     /// The whole window, laid out without a screen. With DIRECT_CAST_SHOTS set to a folder,
     /// also writes what it looks like there (needs a GPU).
     #[test]
@@ -792,6 +832,7 @@ mod tests {
             ("shortcuts", [1366.0, 900.0], false),
             ("chat", [1366.0, 768.0], false),
             ("sound", [1366.0, 1500.0], false),
+            ("nomic", [1366.0, 768.0], false),
         ] {
             let mut builder = egui_kittest::Harness::builder()
                 .with_size(size)
@@ -810,6 +851,11 @@ mod tests {
                 (full.look.rounding, full.look.border) = (0.3, 12.0);
                 scenes.scenes[0].sources.insert(0, full);
             }
+            if shot == "nomic" {
+                scenes.scenes[0]
+                    .sources
+                    .retain(|s| !matches!(s.kind, SourceKind::Audio { .. }));
+            }
             let mut app: Option<DirectCastApp> = None;
             let mut harness = builder.build_ui(move |ui| {
                 let app = app.get_or_insert_with(|| {
@@ -822,9 +868,12 @@ mod tests {
                     app.show_shortcuts = shot == "shortcuts";
                     app.show_tab(match shot {
                         "chat" => Tab::Chat,
-                        "sound" => Tab::Sound,
+                        "sound" | "nomic" => Tab::Sound,
                         _ => Tab::Settings,
                     });
+                }
+                if shot == "nomic" {
+                    app.devices.audio = vec!["Microphone (Yeti Stereo Microphone)".into()];
                 }
                 app.audio.pretend(audio::DESKTOP, 0.3);
                 app.update_preview(&ui.ctx().clone());

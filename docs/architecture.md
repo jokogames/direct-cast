@@ -13,7 +13,7 @@
 | `native/` | Ce que Windows donne directement : écrans (duplication du bureau, plus le curseur), fenêtres (Windows Graphics Capture), webcams (Media Foundation). Le seul endroit avec de l'`unsafe`. |
 | `stream.rs` | Lance ffmpeg, lui envoie les images à 30 ou 60 i/s sur stdin, lui sert le son mixé par une connexion locale, lit son journal. |
 | `audio.rs` | Entrées audio écoutées, niveaux, mixage à 48 kHz stéréo. La capture elle-même est dans `native/sound.rs` (WASAPI). |
-| `audio/filters.rs`, `app/sound.rs` | Ce qui est fait à chaque entrée avant le mixage, et l'onglet Son qui le règle. |
+| `audio/filters.rs`, `app/sound.rs` | Ce qui est fait à chaque entrée avant le mixage, et l'onglet Micro, son qui le règle. |
 | `stream/direct.rs` | Diffusion et enregistrement sans ffmpeg : cadence, encodeurs de Windows (`native/encode.rs`), mise en ordre et envoi. |
 | `h264.rs`, `rtmp.rs` | Mise en forme H.264 et AAC pour RTMP, et le protocole lui-même. |
 | `app/stage.rs`, `app/shape.rs`, `app/history.rs` | L'aperçu à la souris et au clavier, sa géométrie (aimantation, poignées), annuler et rétablir. |

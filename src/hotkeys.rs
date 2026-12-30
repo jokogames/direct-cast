@@ -13,7 +13,10 @@ use crate::scene::Scene;
 pub enum Action {
     Stream,
     Record,
+    /// Cuts the microphones, or gives them back when they are cut.
     Mute,
+    CutMics,
+    OpenMics,
     NextScene,
     PreviousScene,
     /// Goes to the scene of this name.
@@ -28,6 +31,8 @@ pub struct Shortcuts {
     pub stream: Option<Combo>,
     pub record: Option<Combo>,
     pub mute: Option<Combo>,
+    pub cut_mics: Option<Combo>,
+    pub open_mics: Option<Combo>,
     pub next_scene: Option<Combo>,
     pub previous_scene: Option<Combo>,
 }
@@ -39,6 +44,8 @@ impl Shortcuts {
             (self.stream, Action::Stream),
             (self.record, Action::Record),
             (self.mute, Action::Mute),
+            (self.cut_mics, Action::CutMics),
+            (self.open_mics, Action::OpenMics),
             (self.next_scene, Action::NextScene),
             (self.previous_scene, Action::PreviousScene),
         ];
@@ -155,6 +162,17 @@ impl From<Combo> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphones_have_a_key_to_cut_and_one_to_open() {
+        let keys = Shortcuts {
+            cut_mics: "F1".parse().ok(),
+            open_mics: "F2".parse().ok(),
+            ..Default::default()
+        };
+        let all: Vec<_> = keys.all(&[]).into_iter().map(|(_, a)| a).collect();
+        assert_eq!(all, [Action::CutMics, Action::OpenMics]);
+    }
 
     #[test]
     fn shortcuts_are_kept_as_text() {

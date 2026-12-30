@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::Action;
 use crate::sync::lock;
 pub use filters::{Chain, DELAY_MAX, Filters, decibels, gain};
 
@@ -317,6 +318,25 @@ impl Audio {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Does what a shortcut asks of the microphones, if it is about them. Called where the key is
+    /// heard: it works even when the window is not being drawn.
+    pub fn obey(&self, action: &Action) {
+        match action {
+            Action::Mute => _ = self.muted.fetch_xor(true, Ordering::Relaxed),
+            Action::CutMics => self.mute(true),
+            Action::OpenMics => self.mute(false),
+            _ => {}
+        }
+    }
+
+    /// How loud an input is for viewers: nothing once the microphones are cut.
+    pub fn heard_level(&self, name: &str) -> f32 {
+        if self.is_muted() && !is_played(name) {
+            return 0.0;
+        }
+        self.level(name)
+    }
+
     /// How loud an input is now: 1 is the loudest it can be.
     pub fn level(&self, name: &str) -> f32 {
         lock(&self.inputs).get(name).map_or(0.0, |i| i.0.level())
@@ -487,6 +507,21 @@ mod tests {
         let all = [("a".to_owned(), 1.0), (DESKTOP.to_owned(), 1.0)];
         let mix = audio.mix(&mut Listener::default(), &all, 1);
         assert_eq!(mix, [[0.1; 2]]);
+        audio.pretend("a", 0.5);
+        assert_eq!(audio.heard_level("a"), 0.0);
+        audio.obey(&Action::OpenMics);
+        assert!(audio.heard_level("a") > 0.1);
+        for (action, muted) in [
+            (Action::CutMics, true),
+            (Action::CutMics, true),
+            (Action::Mute, false),
+            (Action::Mute, true),
+            (Action::Record, true),
+            (Action::OpenMics, false),
+        ] {
+            audio.obey(&action);
+            assert_eq!(audio.is_muted(), muted, "{action:?}");
+        }
     }
 
     #[test]
@@ -606,6 +641,83 @@ mod tests {
         }
         eprintln!("loudest {loudest:.4}, {:?}", audio.error(&name));
         assert_eq!(audio.error(&name), None);
+    }
+
+    /// Opens the first microphone and only looks at its level: nothing is kept.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn a_real_microphone() {
+        let name = crate::native::microphones().remove(0);
+        let mut desk = Desk::default();
+        desk.inputs.insert(name.clone(), Filters::clear_voice());
+        let audio = Arc::new(Audio::default());
+        audio.sync(std::slice::from_ref(&name), &desk);
+        let mut loudest = 0.0f32;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            loudest = loudest.max(audio.level(&name));
+        }
+        eprintln!("{name}: loudest {loudest:.5}, {:?}", audio.error(&name));
+        assert_eq!(audio.error(&name), None);
+    }
+
+    /// A voice, cut then given back by global shortcuts really pressed (F23 and F24,
+    /// which no keyboard has), measured in the mix that streams and recordings take.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn a_voice_cut_by_real_keys() {
+        use crate::native::{Hotkeys, Pressed};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, keybd_event,
+        };
+        let name = "voice".to_owned();
+        let audio = Arc::new(Audio::default());
+        let sink = Sink::default();
+        lock(&audio.inputs).insert(name.clone(), Input(sink.clone()));
+        std::thread::spawn(move || {
+            let (start, mut given) = (Instant::now(), 0);
+            while !sink.stopped() {
+                std::thread::sleep(Duration::from_millis(10));
+                let due = (start.elapsed().as_secs_f64() * RATE as f64) as usize;
+                sink.push((given..due).map(|i| [(i as f32 * 0.05).sin() * 0.3; 2]));
+                given = due;
+            }
+        });
+        let obeying = audio.clone();
+        let keys = Hotkeys::new(move |p| match p {
+            Pressed::Do(action) => obeying.obey(&action),
+            Pressed::Taken(combo) => panic!("{combo} is taken"),
+        });
+        keys.set(vec![
+            ("F23".parse().unwrap(), Action::CutMics),
+            ("F24".parse().unwrap(), Action::OpenMics),
+        ]);
+        std::thread::sleep(Duration::from_secs(1));
+        let mut me = Listener::default();
+        let mut listen = |key: Option<u8>| {
+            if let Some(key) = key {
+                // SAFETY: plain numbers.
+                unsafe {
+                    keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let (start, mut taken, mut loudest) = (Instant::now(), 0, 0.0f32);
+            while start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+                let due = (start.elapsed().as_secs_f64() * RATE as f64) as usize;
+                let mix = audio.mix(&mut me, &[(name.clone(), 1.0)], due - taken);
+                taken = due;
+                loudest = mix.iter().flatten().fold(loudest, |l, v| l.max(v.abs()));
+            }
+            loudest
+        };
+        let (open, cut, back) = (listen(None), listen(Some(0x86)), listen(Some(0x87)));
+        eprintln!("open {open:.6}, cut {cut:.6}, open again {back:.6}");
+        assert!(open > 0.2 && cut == 0.0 && back > 0.2);
     }
 
     /// Listens to what this computer plays: only when asked, a build machine plays nothing.

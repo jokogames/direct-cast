@@ -13,7 +13,7 @@ En cours, après la 0.3 :
 - aperçu à la souris et au clavier : aimantation, redimensionnement, rotation, recadrage, copier et coller, annuler et rétablir (F1 montre tous les raccourcis) ;
 - infos du stream modifiables dans l'app, en direct aussi : titre, catégorie, tags, langue, préréglages liés aux scènes ;
 - chat Twitch dans l'app : lire, écrire, messages modérés retirés ;
-- onglet Son : réduction de bruit, porte, égaliseur, compresseur, limiteur, décalage, écoute au casque, son d'un seul programme, PC qui baisse quand on parle ;
+- onglet Micro, son : réduction de bruit, porte, égaliseur, compresseur, limiteur, décalage, écoute au casque, son d'un seul programme, PC qui baisse quand on parle ;
 - enregistrement en MP4 dans Vidéos/Direct Cast, en stream ou non, avec son propre débit et, au choix, une piste pour les micros et une pour le PC ;
 - transitions entre les scènes (coupe, fondu, glissement), pour l'image et le son ;
 - raccourcis globaux, qui marchent pendant un jeu : stream, enregistrement, micros, scènes ;
